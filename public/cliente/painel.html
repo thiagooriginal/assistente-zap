@@ -8239,7 +8239,21 @@
       currentDetailsAppointment = null;
     }
 
-    function openNewAppointmentWithSlot(dateStr, timeStr, staffId = null) {
+    async function resetAndOpenNewAppointmentModal({ dateStr, timeStr = '', staffId = null } = {}) {
+      await Promise.all([
+        populateAppointmentServices(),
+        populateStaffSelect(document.getElementById('aptStaffSelect')),
+      ]);
+
+      const resolvedDate = dateStr || formatLocalDateISO(new Date());
+      const resolvedTime = timeStr || '';
+
+      const clientName = document.getElementById('aptClientName');
+      if (clientName) clientName.value = '';
+
+      const clientPhone = document.getElementById('aptClientPhone');
+      if (clientPhone) clientPhone.value = '';
+
       const aptDate = document.getElementById('aptDate');
       const aptDateDisplay = document.getElementById('aptDateDisplay');
       const aptDatePicker = document.getElementById('aptDatePicker');
@@ -8247,18 +8261,44 @@
       const aptTimeInput = document.getElementById('aptTimeInput');
       const aptStaff = document.getElementById('aptStaffSelect');
 
-      if (aptDate) aptDate.value = dateStr;
-      if (aptDatePicker) aptDatePicker.value = dateStr;
-      if (aptDateDisplay) aptDateDisplay.value = isoToBRDate(dateStr);
-      if (aptTime) aptTime.value = timeStr;
-      if (aptTimeInput) aptTimeInput.value = timeStr;
+      if (aptDate) aptDate.value = resolvedDate;
+      if (aptDatePicker) aptDatePicker.value = resolvedDate;
+      if (aptDateDisplay) {
+        aptDateDisplay.value = isoToBRDate(resolvedDate);
+        aptDateDisplay.classList.remove('border-rose-500');
+      }
+      document.getElementById('aptDateError')?.classList.add('hidden');
+
+      if (aptTime) aptTime.value = resolvedTime;
+      if (aptTimeInput) {
+        aptTimeInput.value = resolvedTime;
+        aptTimeInput.classList.remove('border-rose-500');
+      }
+      document.getElementById('aptTimeError')?.classList.add('hidden');
+
       if (staffId && aptStaff) aptStaff.value = staffId;
 
-      if (typeof checkNewAppointmentSlot === 'function') checkNewAppointmentSlot();
+      document.getElementById('aptSuggestedSlotsContainer')?.classList.add('hidden');
+      document.getElementById('aptTimeDropdown')?.classList.add('hidden');
+      document.getElementById('aptBeautyCalendarPopover')?.classList.add('hidden');
+      document.getElementById('aptAutoStaffAssignedHint')?.classList.add('hidden');
+
+      const statusSelect = document.getElementById('aptStatusSelect');
+      if (statusSelect) statusSelect.value = 'CONFIRMADO';
+
+      const reminderConsent = document.getElementById('aptReminderConsent');
+      if (reminderConsent) reminderConsent.checked = false;
+
+      if (resolvedTime && typeof checkNewAppointmentSlot === 'function') checkNewAppointmentSlot();
       if (typeof validateAppointmentFormCompletion === 'function') validateAppointmentFormCompletion();
+      if (typeof fetchNewAppointmentSlots === 'function') fetchNewAppointmentSlots();
 
       RaiaModalManager.open('modalNewAppointment');
       safeLucideCreateIcons();
+    }
+
+    function openNewAppointmentWithSlot(dateStr, timeStr = '', staffId = null) {
+      return resetAndOpenNewAppointmentModal({ dateStr, timeStr, staffId });
     }
 
     function renderDayTimeline(appointments, targetDate) {
@@ -8859,7 +8899,7 @@
         appointmentsState.appointments = appointments || [];
 
         if (!appointments || appointments.length === 0) {
-          list.innerHTML = '<div class="p-8 text-center text-slate-400 text-xs bg-[#07080c] rounded-xl border border-white/5">Nenhum atendimento encontrado para os filtros selecionados.</div>';
+          list.innerHTML = '<div class="p-8 text-center text-xs bg-[#FAF5EF] text-[#7A6255] rounded-2xl border border-[#EED8C6]/80">Nenhum atendimento encontrado para os filtros selecionados.</div>';
           return;
         }
 
@@ -10339,59 +10379,10 @@
 
     // Abrir Modal Novo Agendamento
     document.getElementById('btnOpenNewAppointmentModal')?.addEventListener('click', async () => {
-      await Promise.all([
-        populateAppointmentServices(),
-        populateStaffSelect(document.getElementById('aptStaffSelect')),
-      ]);
-
-      const today = new Date();
-      const yyyy = today.getFullYear();
-      const mm = String(today.getMonth() + 1).padStart(2, '0');
-      const dd = String(today.getDate()).padStart(2, '0');
-      const isoToday = `${yyyy}-${mm}-${dd}`;
-      const brToday = `${dd}/${mm}/${yyyy}`;
-
-      const clientName = document.getElementById('aptClientName');
-      if (clientName) clientName.value = '';
-
-      const clientPhone = document.getElementById('aptClientPhone');
-      if (clientPhone) clientPhone.value = '';
-
-      const dateDisplay = document.getElementById('aptDateDisplay');
-      if (dateDisplay) {
-        dateDisplay.value = brToday;
-        dateDisplay.classList.remove('border-rose-500');
-      }
-      document.getElementById('aptDatePicker').value = isoToday;
-      document.getElementById('aptDate').value = isoToday;
-      document.getElementById('aptDateError')?.classList.add('hidden');
-
-      const timeInput = document.getElementById('aptTimeInput');
-      if (timeInput) {
-        timeInput.value = '';
-        timeInput.classList.remove('border-rose-500');
-      }
-      document.getElementById('aptTime').value = '';
-      document.getElementById('aptTimeError')?.classList.add('hidden');
-
-      document.getElementById('aptSuggestedSlotsContainer')?.classList.add('hidden');
-      document.getElementById('aptTimeDropdown')?.classList.add('hidden');
-      document.getElementById('aptBeautyCalendarPopover')?.classList.add('hidden');
-      document.getElementById('aptAutoStaffAssignedHint')?.classList.add('hidden');
-
-      const statusSelect = document.getElementById('aptStatusSelect');
-      if (statusSelect) statusSelect.value = 'CONFIRMADO';
-
-      const reminderConsent = document.getElementById('aptReminderConsent');
-      if (reminderConsent) reminderConsent.checked = false;
-
-      // Inicia desabilitado até preencher todos os campos obrigatórios
-      validateAppointmentFormCompletion();
-
-      fetchNewAppointmentSlots();
-
-      RaiaModalManager.open('modalNewAppointment');
-      safeLucideCreateIcons();
+      await resetAndOpenNewAppointmentModal({
+        dateStr: formatLocalDateISO(new Date()),
+        timeStr: '',
+      });
     });
 
     const closeNewAppointmentModal = () => {
@@ -10836,6 +10827,7 @@
 
     document.getElementById('aptNavToday')?.addEventListener('click', () => {
       appointmentsState.currentDate = new Date();
+      appointmentsState.selectedDate = formatLocalDateISO(appointmentsState.currentDate);
       loadAppointments();
     });
 
@@ -10854,6 +10846,7 @@
     document.getElementById('aptJumpDatePicker')?.addEventListener('change', (e) => {
       if (e.target.value) {
         appointmentsState.currentDate = new Date(e.target.value + 'T12:00:00');
+        appointmentsState.selectedDate = e.target.value;
         loadAppointments();
       }
     });

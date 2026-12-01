@@ -44,7 +44,7 @@ const db = require('../src/database/db');
 const demoStudioAuroraService = require('../src/services/demoStudioAuroraService');
 const { app } = require('../src/server/app');
 
-const ARTIFACT_DIR = path.resolve('C:/Users/Acer/.gemini/antigravity/brain/02a81ab1-3f50-4b80-b427-db4dc205d437');
+const ARTIFACT_DIR = process.env.CAPTURE_ARTIFACT_DIR ? path.resolve(process.env.CAPTURE_ARTIFACT_DIR) : null;
 const BEAUTY_DIR = path.resolve('public/images/beauty');
 const TEST_PORT = 4129;
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
@@ -106,7 +106,8 @@ async function captureScreens() {
           }).on('error', reject);
         });
         if (pagesList && pagesList.length > 0) break;
-      } catch (_) {
+      } catch (err) {
+        console.warn(`[CDP] Tentativa ${attempt}/15 falhou ao consultar /json/list: ${err?.message || err}`);
         await sleep(500);
       }
     }
@@ -204,12 +205,32 @@ async function captureScreens() {
       });
       await sleep(2000);
 
-      const shot = await sendCmd('Page.captureScreenshot', { format: 'png' });
+      const boundsRes = await sendCmd('Runtime.evaluate', {
+        returnByValue: true,
+        expression: `(() => {
+          const monthView = document.getElementById('aptMonthView');
+          const summary = document.getElementById('aptMonthDaySummary');
+          const target = summary || monthView;
+          if (!target) return { height: ${height} };
+          const rect = target.getBoundingClientRect();
+          const totalBottom = Math.ceil(rect.bottom + window.scrollY + 24);
+          return { height: Math.max(${height}, Math.min(2200, totalBottom)) };
+        })()`,
+      });
+      const clipHeight = boundsRes?.result?.value?.height || height;
+
+      const shot = await sendCmd('Page.captureScreenshot', {
+        format: 'png',
+        captureBeyondViewport: true,
+        clip: { x: 0, y: 0, width, height: clipHeight, scale: 1 },
+      });
       const imgBuffer = Buffer.from(shot.data, 'base64');
 
-      const outArtifactPath = path.join(ARTIFACT_DIR, `jessica-calendar-${label}.png`);
-      fs.writeFileSync(outArtifactPath, imgBuffer);
-      console.log(`  -> Salvo no artifact: ${outArtifactPath}`);
+      if (ARTIFACT_DIR && fs.existsSync(ARTIFACT_DIR)) {
+        const outArtifactPath = path.join(ARTIFACT_DIR, `jessica-calendar-${label}.png`);
+        fs.writeFileSync(outArtifactPath, imgBuffer);
+        console.log(`  -> Salvo no artifact: ${outArtifactPath}`);
+      }
 
       if (fs.existsSync(BEAUTY_DIR)) {
         const outBeautyPath = path.join(BEAUTY_DIR, `jessica-calendar-${label}.png`);
@@ -235,7 +256,9 @@ async function captureScreens() {
     try {
       if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
       if (fs.existsSync(tempAuthDir)) fs.rmSync(tempAuthDir, { recursive: true, force: true });
-    } catch (_) {}
+    } catch (cleanupErr) {
+      console.warn('[CLEANUP] Falha não crítica ao remover arquivos temporários:', cleanupErr?.message || cleanupErr);
+    }
   }
 }
 
