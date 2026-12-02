@@ -265,9 +265,9 @@ function isMfaBootstrapAllowedPath(pathName) {
     pathName === '/api/me' ||
     pathName === '/api/auth/logout' ||
     pathName === '/api/admin/security/mfa/status' ||
-    pathName === '/api/admin/security/mfa/setup' ||
-    pathName === '/api/admin/security/mfa/verify-setup' ||
-    pathName === '/api/admin/security/mfa/verify'
+    pathName === '/api/admin/security/mfa/verify' ||
+    pathName === '/api/admin/security/mfa/initial-setup' ||
+    pathName === '/api/admin/security/mfa/initial-verify'
   );
 }
 
@@ -276,14 +276,35 @@ function enforceAdminMfaPolicy(req, res) {
   const isUserMfaEnabled = Boolean(req.user?.totp_enabled);
   const isMfaRequired = isGlobalMfaActive || isUserMfaEnabled || config.adminMfaEnabled || config.isProduction;
 
-  if (isMfaRequired && Number(req.user?.session_mfa_verified || 0) !== 1 && !isMfaBootstrapAllowedPath(req.path)) {
-    res.status(403).json({
-      success: false,
-      error: 'Acesso bloqueado: verificação MFA (TOTP) obrigatória para operações administrativas.',
-      code: 'FORBIDDEN_MFA_VERIFICATION_REQUIRED',
-      mfaRequired: true,
-    });
-    return false;
+  if (isMfaRequired && Number(req.user?.session_mfa_verified || 0) !== 1) {
+    if (!isMfaBootstrapAllowedPath(req.path)) {
+      res.status(403).json({
+        success: false,
+        error: 'Acesso bloqueado: verificação MFA (TOTP) obrigatória para operações administrativas.',
+        code: 'FORBIDDEN_MFA_VERIFICATION_REQUIRED',
+        mfaRequired: true,
+      });
+      return false;
+    }
+
+    if (req.path === '/api/admin/security/mfa/initial-setup' || req.path === '/api/admin/security/mfa/initial-verify') {
+      if (req.user?.session_auth_method !== 'password') {
+        res.status(403).json({
+          success: false,
+          error: 'Sessões sem autenticação por senha (incluindo link mágico) não podem cadastrar autenticador MFA.',
+          code: 'FORBIDDEN_MAGIC_SESSION_CANNOT_ENROLL_MFA',
+        });
+        return false;
+      }
+      if (isUserMfaEnabled || isGlobalMfaActive) {
+        res.status(403).json({
+          success: false,
+          error: 'MFA já configurado. Autentique com o fator atual para gerenciar ou substituir o autenticador.',
+          code: 'MFA_ALREADY_CONFIGURED',
+        });
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -862,7 +883,7 @@ app.get('/auth/magic', authLimiter, (req, res) => {
   }
 
   userService.consumeMagicToken(user.id);
-  const { sessionToken } = userService.createUserSession(user.id, 7, { mfaVerified: false });
+  const { sessionToken } = userService.createUserSession(user.id, 7, { mfaVerified: false, authMethod: 'magic' });
   setSessionCookies(req, res, sessionToken, 7 * 24 * 3600);
 
   logSecurityEvent({
@@ -910,8 +931,18 @@ app.post('/api/auth/admin-login', authLimiter, (req, res) => {
 
   let admin = db.prepare("SELECT * FROM users WHERE role = 'ADMIN' ORDER BY id ASC LIMIT 1").get();
   if (!admin) {
-    const defaultPhone = config.authorizedPhone ? config.authorizedPhone.split(',')[0].replace(/\D/g, '') : '5511951364159';
-    const created = userService.getOrCreateUser({ phoneNumber: defaultPhone || '5511951364159', name: 'Administrador' });
+    const authPhones = (config.authorizedPhone || '')
+      .split(',')
+      .map((p) => p.replace(/\D/g, ''))
+      .filter((p) => p.length >= 10);
+    if (authPhones.length === 0) {
+      return res.status(503).json({
+        success: false,
+        error: 'Nenhum administrador cadastrado e AUTHORIZED_PHONE não configurada.',
+        code: 'ADMIN_ACCOUNT_NOT_CONFIGURED',
+      });
+    }
+    const created = userService.getOrCreateUser({ phoneNumber: authPhones[0], name: 'Administrador' });
     admin = created.user;
     db.prepare("UPDATE users SET role = 'ADMIN', plan = 'PRO' WHERE id = ?").run(admin.id);
   }
@@ -982,7 +1013,7 @@ app.post('/api/auth/admin-login', authLimiter, (req, res) => {
     mfaVerified = false;
   }
 
-  const { sessionToken } = userService.createUserSession(admin.id, 7, { mfaVerified });
+  const { sessionToken } = userService.createUserSession(admin.id, 7, { mfaVerified, authMethod: 'password' });
   const csrfToken = setSessionCookies(req, res, sessionToken, 7 * 24 * 3600);
 
   logSecurityEvent({
@@ -1037,10 +1068,34 @@ app.get('/api/admin/security/mfa/status', requireAdmin, (req, res) => {
   });
 });
 
-app.post('/api/admin/security/mfa/setup', requireAdmin, (req, res) => {
+// Fluxo explícito e restrito de cadastro INICIAL de MFA (somente sessão por senha e sem MFA existente)
+app.post('/api/admin/security/mfa/initial-setup', requireAdmin, (req, res) => {
   if (req.isApiKeyAuth) {
-    return res.status(403).json({ success: false, error: 'Setup MFA exige sessão interativa.' });
+    return res.status(403).json({ success: false, error: 'Cadastro inicial MFA exige sessão interativa por senha.' });
   }
+  if (req.user?.session_auth_method !== 'password') {
+    return res.status(403).json({
+      success: false,
+      error: 'Sessões sem autenticação por senha (incluindo link mágico) não podem cadastrar autenticador MFA.',
+      code: 'FORBIDDEN_MAGIC_SESSION_CANNOT_ENROLL_MFA',
+    });
+  }
+  if (Boolean(req.user?.totp_enabled) || Boolean(config.adminTotpSecret)) {
+    return res.status(403).json({
+      success: false,
+      error: 'MFA já configurado. Utilize o fluxo autenticado de substituição.',
+      code: 'MFA_ALREADY_CONFIGURED',
+    });
+  }
+  const password = String(req.body?.password || '').trim();
+  if (!password || !config.adminPassword || !timingSafeCompare(password, config.adminPassword)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Confirmação de senha obrigatória para iniciar o cadastro MFA.',
+      code: 'PASSWORD_CONFIRMATION_REQUIRED',
+    });
+  }
+
   const secret = totpService.generateSecret();
   const encrypted = totpService.encryptSecret(secret);
   const recovery = totpService.generateHashedRecoveryCodes(8);
@@ -1053,7 +1108,7 @@ app.post('/api/admin/security/mfa/setup', requireAdmin, (req, res) => {
     WHERE id = ?
   `).run(encrypted, JSON.stringify(recovery.hashedCodes), req.user.id);
 
-  res.json({
+  return res.json({
     success: true,
     secret,
     otpauthUri,
@@ -1061,19 +1116,123 @@ app.post('/api/admin/security/mfa/setup', requireAdmin, (req, res) => {
   });
 });
 
-app.post('/api/admin/security/mfa/verify-setup', requireAdmin, (req, res) => {
-  const code = String(req.body?.code || '').trim();
-  const user = userService.getUserById(req.user.id);
-  if (!user?.totp_secret) {
-    return res.status(400).json({ success: false, error: 'Execute /mfa/setup antes de confirmar.' });
+app.post('/api/admin/security/mfa/initial-verify', requireAdmin, (req, res) => {
+  if (req.isApiKeyAuth || req.user?.session_auth_method !== 'password') {
+    return res.status(403).json({
+      success: false,
+      error: 'Sessões sem autenticação por senha não podem confirmar autenticador inicial.',
+      code: 'FORBIDDEN_MAGIC_SESSION_CANNOT_ENROLL_MFA',
+    });
   }
+  const user = userService.getUserById(req.user.id);
+  if (Boolean(user?.totp_enabled) || Boolean(config.adminTotpSecret)) {
+    return res.status(403).json({
+      success: false,
+      error: 'MFA já configurado.',
+      code: 'MFA_ALREADY_CONFIGURED',
+    });
+  }
+  if (!user?.totp_secret) {
+    return res.status(400).json({ success: false, error: 'Execute /mfa/initial-setup antes de confirmar.' });
+  }
+  const code = String(req.body?.code || '').trim();
   const resVerify = totpService.verifyToken(code, user.totp_secret);
   if (!resVerify || !resVerify.valid) {
     return res.status(401).json({ success: false, error: 'Código TOTP inválido.' });
   }
   db.prepare('UPDATE users SET totp_enabled = 1, session_mfa_verified = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(user.id);
   logSecurityEvent({ eventType: AUDIT_EVENTS.ADMIN_MFA_ENABLED, userId: user.id, req, status: 'SUCCESS' });
-  res.json({ success: true, mfaEnabled: true, mfaVerified: true });
+  return res.json({ success: true, mfaEnabled: true, mfaVerified: true });
+});
+
+// Substituição/rotação de autenticador existente: exige sessão MFA verificada + confirmação do fator atual (ou recovery code)
+app.post('/api/admin/security/mfa/setup', requireInteractiveAdmin, (req, res) => {
+  const user = userService.getUserById(req.user.id);
+  const hasExistingMfa = Boolean(user?.totp_enabled) || Boolean(config.adminTotpSecret);
+  if (hasExistingMfa) {
+    const currentMfaCode = String(req.body?.currentMfaCode || '').trim();
+    const currentRecoveryCode = String(req.body?.currentRecoveryCode || '').trim();
+    if (!currentMfaCode && !currentRecoveryCode) {
+      return res.status(403).json({
+        success: false,
+        error: 'Confirmação com o fator MFA atual ou código de recuperação é obrigatória para substituir o autenticador.',
+        code: 'CURRENT_MFA_CONFIRMATION_REQUIRED',
+      });
+    }
+    let confirmed = false;
+    if (currentMfaCode) {
+      if (user?.totp_enabled && user?.totp_secret) {
+        const rUser = totpService.verifyToken(currentMfaCode, user.totp_secret);
+        confirmed = Boolean(rUser && rUser.valid);
+      }
+      if (!confirmed && config.adminTotpSecret) {
+        const rGlobal = totpService.verifyToken(currentMfaCode, config.adminTotpSecret);
+        confirmed = Boolean(rGlobal && rGlobal.valid);
+      }
+    }
+    if (!confirmed && currentRecoveryCode && user?.totp_recovery_codes) {
+      try {
+        const hashes = JSON.parse(user.totp_recovery_codes);
+        const check = totpService.verifyRecoveryCode(currentRecoveryCode, hashes);
+        if (check.valid) {
+          confirmed = true;
+          const remaining = Array.isArray(hashes) ? hashes.filter((_, idx) => idx !== check.matchedIndex) : [];
+          db.prepare('UPDATE users SET totp_recovery_codes = ? WHERE id = ?').run(JSON.stringify(remaining), user.id);
+        }
+      } catch (err) {
+        console.error('[MFA] Erro ao validar recovery code em /setup:', err.message);
+      }
+    }
+    if (!confirmed) {
+      logSecurityEvent({ eventType: AUDIT_EVENTS.ADMIN_MFA_FAILED, userId: req.user.id, req, status: 'FAILED' });
+      return res.status(401).json({ success: false, error: 'Fator MFA atual ou código de recuperação inválido.' });
+    }
+  }
+
+  const secret = totpService.generateSecret();
+  const encrypted = totpService.encryptSecret(secret);
+  const recovery = totpService.generateHashedRecoveryCodes(8);
+  const accountName = req.user.phone_number || 'admin@raiaagentes.com.br';
+  const otpauthUri = totpService.generateOtpAuthUri({ secret, accountName, issuer: 'RAIA AGENTES' });
+
+  db.prepare(`
+    UPDATE users
+    SET totp_pending_secret = ?, totp_pending_recovery_codes = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(encrypted, JSON.stringify(recovery.hashedCodes), req.user.id);
+
+  return res.json({
+    success: true,
+    secret,
+    otpauthUri,
+    recoveryCodes: recovery.plainCodes,
+  });
+});
+
+app.post('/api/admin/security/mfa/verify-setup', requireInteractiveAdmin, (req, res) => {
+  const code = String(req.body?.code || '').trim();
+  const user = userService.getUserById(req.user.id);
+  const pendingSecret = user?.totp_pending_secret;
+  if (!pendingSecret) {
+    return res.status(400).json({ success: false, error: 'Execute /mfa/setup antes de confirmar a substituição.' });
+  }
+  const resVerify = totpService.verifyToken(code, pendingSecret);
+  if (!resVerify || !resVerify.valid) {
+    return res.status(401).json({ success: false, error: 'Código TOTP inválido para o novo autenticador.' });
+  }
+  db.prepare(`
+    UPDATE users
+    SET totp_secret = totp_pending_secret,
+        totp_recovery_codes = COALESCE(totp_pending_recovery_codes, totp_recovery_codes),
+        totp_pending_secret = NULL,
+        totp_pending_recovery_codes = NULL,
+        totp_enabled = 1,
+        session_mfa_verified = 1,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(user.id);
+  logSecurityEvent({ eventType: AUDIT_EVENTS.ADMIN_MFA_ENABLED, userId: user.id, req, status: 'SUCCESS', details: { rotated: true } });
+  return res.json({ success: true, mfaEnabled: true, mfaVerified: true });
 });
 
 app.post('/api/admin/security/mfa/verify', requireAdmin, (req, res) => {

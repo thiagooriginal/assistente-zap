@@ -310,4 +310,70 @@ describe('Correção Definitiva Admin (main -> fix/admin-security-p0) — Homolo
     const asaasBlocked = await makeRequest('GET', '/api/asaas/status', clientHeaders);
     assert.equal(asaasBlocked.statusCode, 403);
   });
+
+  test('6. Sessões pré-MFA e magic-link são impedidas de cadastrar/substituir/confirmar autenticador; substituição exige fator atual', async () => {
+    const adminRow = db.prepare("SELECT id FROM users WHERE role = 'ADMIN' LIMIT 1").get();
+
+    // 6a. Sessão pré-MFA por senha NÃO pode chamar /mfa/setup, /mfa/verify-setup nem /mfa/initial-setup (MFA já existe)
+    const preMfaPass = userService.createUserSession(adminRow.id, 1, { mfaVerified: false, authMethod: 'password' });
+    for (const p of ['/api/admin/security/mfa/setup', '/api/admin/security/mfa/verify-setup', '/api/admin/security/mfa/initial-setup', '/api/admin/security/mfa/initial-verify']) {
+      const r = await makeRequest('POST', p, { Authorization: `Bearer ${preMfaPass.sessionToken}` }, { password: process.env.ADMIN_PASSWORD, code: '123456' });
+      assert.equal(r.statusCode, 403, `Sessão pré-MFA em ${p} deve retornar 403`);
+    }
+
+    // 6b. Sessão originada por link mágico NÃO pode chamar nenhum endpoint de cadastro/substituição/confirmação MFA
+    const magic = userService.generateMagicToken(adminRow.id, baseUrl, 15);
+    const magicEx = await makeRequest('GET', `/auth/magic?token=${magic.token}`);
+    assert.equal(magicEx.statusCode, 302);
+    const magicCookies = parseSetCookies(magicEx.headers['set-cookie']);
+    const magicHeaders = {
+      Cookie: `auth_token=${magicCookies.auth_token}; csrf_token=${magicCookies.csrf_token}`,
+      'X-CSRF-Token': magicCookies.csrf_token,
+    };
+    for (const p of ['/api/admin/security/mfa/setup', '/api/admin/security/mfa/verify-setup', '/api/admin/security/mfa/initial-setup', '/api/admin/security/mfa/initial-verify']) {
+      const r = await makeRequest('POST', p, magicHeaders, { password: process.env.ADMIN_PASSWORD, code: '123456' });
+      assert.equal(r.statusCode, 403, `Sessão magic-link em ${p} deve retornar 403`);
+    }
+
+    // 6c. Sessão MFA verificada exige confirmação do fator atual para substituir autenticador
+    const validCode = totpService.generateToken(process.env.ADMIN_TOTP_SECRET);
+    const loginRes = await makeRequest('POST', '/api/auth/admin-login', {}, { password: process.env.ADMIN_PASSWORD, mfaCode: validCode });
+    assert.equal(loginRes.statusCode, 200);
+    const adminHeaders = { Authorization: `Bearer ${loginRes.body.token}` };
+
+    const noCurrentFactor = await makeRequest('POST', '/api/admin/security/mfa/setup', adminHeaders, {});
+    assert.equal(noCurrentFactor.statusCode, 403);
+    assert.equal(noCurrentFactor.body.code, 'CURRENT_MFA_CONFIRMATION_REQUIRED');
+
+    const badCurrentFactor = await makeRequest('POST', '/api/admin/security/mfa/setup', adminHeaders, { currentMfaCode: '000000' });
+    assert.equal(badCurrentFactor.statusCode, 401);
+
+    const okRotateSetup = await makeRequest('POST', '/api/admin/security/mfa/setup', adminHeaders, { currentMfaCode: validCode });
+    assert.equal(okRotateSetup.statusCode, 200);
+    assert.ok(okRotateSetup.body.secret);
+
+    const newCode = totpService.generateToken(okRotateSetup.body.secret);
+    const okRotateVerify = await makeRequest('POST', '/api/admin/security/mfa/verify-setup', adminHeaders, { code: newCode });
+    assert.equal(okRotateVerify.statusCode, 200);
+    assert.equal(okRotateVerify.body.mfaEnabled, true);
+  });
+
+  test('7. Criação de administrador sem AUTHORIZED_PHONE falha fechado sem telefone fixo', async () => {
+    const config = require('../src/config');
+    const prevAuthPhone = config.authorizedPhone;
+    config.authorizedPhone = '';
+    const savedAdmins = db.prepare("SELECT id, role FROM users WHERE role = 'ADMIN'").all();
+    db.prepare("UPDATE users SET role = 'USER' WHERE role = 'ADMIN'").run();
+
+    try {
+      const res = await makeRequest('POST', '/api/auth/admin-login', {}, { password: process.env.ADMIN_PASSWORD });
+      assert.equal(res.statusCode, 503);
+      assert.equal(res.body.code, 'ADMIN_ACCOUNT_NOT_CONFIGURED');
+    } finally {
+      config.authorizedPhone = prevAuthPhone;
+      for (const a of savedAdmins) {
+        db.prepare('UPDATE users SET role = ? WHERE id = ?').run(a.role, a.id);
+      }
+    }
+  });
 });

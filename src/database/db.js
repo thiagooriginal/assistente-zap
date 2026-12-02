@@ -275,9 +275,12 @@ ensureColumnExists('users', 'magic_token_expires_at', 'TEXT');
 ensureColumnExists('users', 'session_token', 'TEXT');
 ensureColumnExists('users', 'session_expires_at', 'TEXT');
 ensureColumnExists('users', 'session_mfa_verified', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumnExists('users', 'session_auth_method', 'TEXT');
 ensureColumnExists('users', 'totp_secret', 'TEXT');
 ensureColumnExists('users', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumnExists('users', 'totp_recovery_codes', 'TEXT');
+ensureColumnExists('users', 'totp_pending_secret', 'TEXT');
+ensureColumnExists('users', 'totp_pending_recovery_codes', 'TEXT');
 ensureColumnExists('users', 'last_login_at', 'TEXT');
 
 try {
@@ -336,48 +339,40 @@ runVersionedMigration(
   }
 );
 
-// 3. Ensure Master Admin user exists (phone: 5511951364159)
+// 3. Ensure authorized admin users configured via AUTHORIZED_PHONE (zero hardcoded phone fallback)
 try {
-  const masterPhone = '5511951364159';
-  const existingUser = db.prepare('SELECT id FROM users WHERE phone_number = ?').get(masterPhone);
-
-  // Read google_token if available
-  let googleTokenStr = null;
-  if (fs.existsSync(config.googleTokenPath)) {
-    try {
-      googleTokenStr = fs.readFileSync(config.googleTokenPath, 'utf8');
-    } catch (e) {
-      console.warn('[Database] Aviso ao ler google_token.json:', e.message);
-    }
-  }
-
-  if (!existingUser) {
-    db.prepare(`
-      INSERT INTO users (phone_number, name, role, plan, google_token)
-      VALUES (?, ?, 'ADMIN', 'PRO', ?)
-    `).run(masterPhone, 'Administrador', googleTokenStr);
-    console.log(`[Database] Usuário Master (${masterPhone}) configurado como ADMIN/PRO.`);
-  } else {
-    // Ensure role and plan are ADMIN and PRO
-    db.prepare(`
-      UPDATE users SET role = 'ADMIN', plan = 'PRO'
-      ${googleTokenStr ? ', google_token = ?' : ''}
-      WHERE id = ?
-    `).run(...(googleTokenStr ? [googleTokenStr, existingUser.id] : [existingUser.id]));
-  }
-
-  // Also ensure User #1 has role = 'ADMIN'
-  db.prepare(`UPDATE users SET role = 'ADMIN', plan = 'PRO' WHERE id = 1`).run();
-
-  // If authorizedPhone is configured in env, make sure it is also ADMIN
   if (config.authorizedPhone) {
-    const phones = config.authorizedPhone.split(',').map(p => p.trim().replace(/\D/g, '')).filter(Boolean);
+    let googleTokenStr = null;
+    if (fs.existsSync(config.googleTokenPath)) {
+      try {
+        googleTokenStr = fs.readFileSync(config.googleTokenPath, 'utf8');
+      } catch (e) {
+        console.warn('[Database] Aviso ao ler google_token.json:', e.message);
+      }
+    }
+    const phones = config.authorizedPhone
+      .split(',')
+      .map((p) => p.trim().replace(/\D/g, ''))
+      .filter((p) => p.length >= 10);
+
     for (const p of phones) {
-      db.prepare(`UPDATE users SET role = 'ADMIN', plan = 'PRO' WHERE phone_number LIKE ?`).run(`%${p.slice(-8)}`);
+      const existingUser = db.prepare('SELECT id FROM users WHERE phone_number = ?').get(p);
+      if (existingUser) {
+        db.prepare(`
+          UPDATE users SET role = 'ADMIN', plan = 'PRO'
+          ${googleTokenStr ? ', google_token = ?' : ''}
+          WHERE id = ?
+        `).run(...(googleTokenStr ? [googleTokenStr, existingUser.id] : [existingUser.id]));
+      } else {
+        db.prepare(`
+          INSERT INTO users (phone_number, name, role, plan, google_token)
+          VALUES (?, 'Administrador', 'ADMIN', 'PRO', ?)
+        `).run(p, googleTokenStr);
+      }
     }
   }
 } catch (err) {
-  console.error('[Database] Erro ao verificar/criar usuário master:', err.message);
+  console.error('[Database] Erro ao verificar/criar usuário administrador autorizado:', err.message);
 }
 
 module.exports = db;

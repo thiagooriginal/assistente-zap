@@ -188,18 +188,20 @@ function createUserSession(userId, durationDays = 7, options = {}) {
   const sessionExpiresAt = new Date(Date.now() + durationDays * 24 * 3600 * 1000).toISOString();
   const mfaVerified = typeof options === 'boolean' ? options : Boolean(options?.mfaVerified);
   const mfaVerifiedVal = mfaVerified ? 1 : 0;
+  const authMethod = typeof options === 'object' && options?.authMethod ? String(options.authMethod) : 'session';
 
   db.prepare(`
     UPDATE users
     SET session_token = ?,
         session_expires_at = ?,
         session_mfa_verified = ?,
+        session_auth_method = ?,
         last_login_at = CURRENT_TIMESTAMP,
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
-  `).run(sessionToken, sessionExpiresAt, mfaVerifiedVal, userId);
+  `).run(sessionToken, sessionExpiresAt, mfaVerifiedVal, authMethod, userId);
 
-  return { sessionToken, sessionExpiresAt, mfaVerified };
+  return { sessionToken, sessionExpiresAt, mfaVerified, authMethod };
 }
 
 /**
@@ -228,6 +230,7 @@ function revokeUserTokens(userId) {
         session_token = NULL,
         session_expires_at = NULL,
         session_mfa_verified = 0,
+        session_auth_method = NULL,
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `).run(userId);
@@ -251,6 +254,7 @@ function revokeAllSessions({ adminOnly = false } = {}) {
         session_token = NULL,
         session_expires_at = NULL,
         session_mfa_verified = 0,
+        session_auth_method = NULL,
         updated_at = CURRENT_TIMESTAMP
     ${where}
   `).run();
