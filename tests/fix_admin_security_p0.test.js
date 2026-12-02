@@ -376,4 +376,90 @@ describe('Correção Definitiva Admin (main -> fix/admin-security-p0) — Homolo
       }
     }
   });
+
+  test('8. Conta USER com telefone em AUTHORIZED_PHONE recebe 403 nas rotas web admin (preservando isUserAdmin no WhatsApp)', async () => {
+    const config = require('../src/config');
+    const prevAuthPhone = config.authorizedPhone;
+    const phoneInEnv = '5511966665555';
+    config.authorizedPhone = phoneInEnv;
+
+    const created = userService.getOrCreateUser({ phoneNumber: phoneInEnv, name: 'Usuario Autorizado WhatsApp' });
+    const userRow = created.user;
+    db.prepare("UPDATE users SET role = 'USER', plan = 'PRO' WHERE id = ?").run(userRow.id);
+    const updatedUser = userService.getUserById(userRow.id);
+
+    try {
+      assert.equal(updatedUser.role, 'USER');
+      assert.equal(userService.isUserAdmin(updatedUser), true, 'WhatsApp isUserAdmin deve preservar AUTHORIZED_PHONE');
+
+      const sess = userService.createUserSession(updatedUser.id, 1, { mfaVerified: true, authMethod: 'magic' });
+      const headers = { Authorization: `Bearer ${sess.sessionToken}` };
+
+      for (const [m, p] of [
+        ['GET', '/api/admin/users'],
+        ['GET', '/api/asaas/status'],
+        ['GET', '/api/admin/security/mfa/status'],
+        ['POST', '/api/admin/security/mfa/setup'],
+      ]) {
+        const res = await makeRequest(m, p, headers, m === 'POST' ? {} : null);
+        assert.equal(res.statusCode, 403, `USER em AUTHORIZED_PHONE deve receber 403 em ${m} ${p}`);
+        assert.equal(res.body.code, 'FORBIDDEN_ADMIN_ONLY');
+      }
+    } finally {
+      config.authorizedPhone = prevAuthPhone;
+    }
+  });
+
+  test('9. Após confirmar autenticador individual, TOTP global e fator anterior são recusados no login, verificação e troca', async () => {
+    const adminRow = db.prepare("SELECT * FROM users WHERE role = 'ADMIN' LIMIT 1").get();
+    // Garante estado limpo sem autenticador individual antes do setup inicial com TOTP global
+    db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_pending_secret = NULL WHERE id = ?').run(adminRow.id);
+
+    const globalCode = totpService.generateToken(process.env.ADMIN_TOTP_SECRET);
+    const initLogin = await makeRequest('POST', '/api/auth/admin-login', {}, { password: process.env.ADMIN_PASSWORD, mfaCode: globalCode });
+    assert.equal(initLogin.statusCode, 200);
+    const initHeaders = { Authorization: `Bearer ${initLogin.body.token}` };
+
+    // Troca TOTP global -> autenticador individual A
+    const setupA = await makeRequest('POST', '/api/admin/security/mfa/setup', initHeaders, { currentMfaCode: globalCode });
+    assert.equal(setupA.statusCode, 200);
+    const secretA = setupA.body.secret;
+    const codeA = totpService.generateToken(secretA);
+    const verifyA = await makeRequest('POST', '/api/admin/security/mfa/verify-setup', initHeaders, { code: codeA });
+    assert.equal(verifyA.statusCode, 200);
+
+    // TOTP global agora deve ser RECUSADO em login, /mfa/verify e /mfa/setup
+    const globalLoginAfterA = await makeRequest('POST', '/api/auth/admin-login', {}, { password: process.env.ADMIN_PASSWORD, mfaCode: globalCode });
+    assert.equal(globalLoginAfterA.statusCode, 401);
+
+    const loginA = await makeRequest('POST', '/api/auth/admin-login', {}, { password: process.env.ADMIN_PASSWORD, mfaCode: codeA });
+    assert.equal(loginA.statusCode, 200);
+    const headersA = { Authorization: `Bearer ${loginA.body.token}` };
+
+    const verifyGlobalAfterA = await makeRequest('POST', '/api/admin/security/mfa/verify', headersA, { code: globalCode });
+    assert.equal(verifyGlobalAfterA.statusCode, 401);
+
+    const setupGlobalAfterA = await makeRequest('POST', '/api/admin/security/mfa/setup', headersA, { currentMfaCode: globalCode });
+    assert.equal(setupGlobalAfterA.statusCode, 401);
+
+    // Troca autenticador individual A -> autenticador individual B
+    const setupB = await makeRequest('POST', '/api/admin/security/mfa/setup', headersA, { currentMfaCode: codeA });
+    assert.equal(setupB.statusCode, 200);
+    const secretB = setupB.body.secret;
+    const codeB = totpService.generateToken(secretB);
+    const verifyB = await makeRequest('POST', '/api/admin/security/mfa/verify-setup', headersA, { code: codeB });
+    assert.equal(verifyB.statusCode, 200);
+
+    // Fator anterior (A) agora deve ser RECUSADO em login, /mfa/verify e /mfa/setup
+    assert.equal((await makeRequest('POST', '/api/auth/admin-login', {}, { password: process.env.ADMIN_PASSWORD, mfaCode: codeA })).statusCode, 401);
+    const loginB = await makeRequest('POST', '/api/auth/admin-login', {}, { password: process.env.ADMIN_PASSWORD, mfaCode: codeB });
+    assert.equal(loginB.statusCode, 200);
+    const headersB = { Authorization: `Bearer ${loginB.body.token}` };
+
+    assert.equal((await makeRequest('POST', '/api/admin/security/mfa/verify', headersB, { code: codeA })).statusCode, 401);
+    assert.equal((await makeRequest('POST', '/api/admin/security/mfa/setup', headersB, { currentMfaCode: codeA })).statusCode, 401);
+
+    // Novo fator (B) funciona em /mfa/verify
+    assert.equal((await makeRequest('POST', '/api/admin/security/mfa/verify', headersB, { code: codeB })).statusCode, 200);
+  });
 });

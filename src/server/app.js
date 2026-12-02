@@ -377,7 +377,7 @@ function authMiddleware(req, res, next) {
 
 function requireAdmin(req, res, next) {
   authMiddleware(req, res, () => {
-    if (!userService.isUserAdmin(req.user)) {
+    if (req.user?.role !== 'ADMIN') {
       logSecurityEvent({
         eventType: AUDIT_EVENTS.UNAUTHORIZED_ACCESS_BLOCKED,
         userId: req.user?.id,
@@ -403,7 +403,7 @@ function requireInteractiveAdmin(req, res, next) {
         code: 'FORBIDDEN_INTERACTIVE_SESSION_REQUIRED',
       });
     }
-    if (!userService.isUserAdmin(req.user)) {
+    if (req.user?.role !== 'ADMIN') {
       logSecurityEvent({
         eventType: AUDIT_EVENTS.UNAUTHORIZED_ACCESS_BLOCKED,
         userId: req.user?.id,
@@ -969,8 +969,7 @@ app.post('/api/auth/admin-login', authLimiter, (req, res) => {
       if (isUserMfa && admin.totp_secret) {
         const resUserMfa = totpService.verifyToken(cleanMfaCode, admin.totp_secret);
         validMfa = Boolean(resUserMfa && resUserMfa.valid);
-      }
-      if (!validMfa && isGlobalMfa) {
+      } else if (isGlobalMfa) {
         const resGlobalMfa = totpService.verifyToken(cleanMfaCode, config.adminTotpSecret);
         validMfa = Boolean(resGlobalMfa && resGlobalMfa.valid);
       }
@@ -1164,8 +1163,7 @@ app.post('/api/admin/security/mfa/setup', requireInteractiveAdmin, (req, res) =>
       if (user?.totp_enabled && user?.totp_secret) {
         const rUser = totpService.verifyToken(currentMfaCode, user.totp_secret);
         confirmed = Boolean(rUser && rUser.valid);
-      }
-      if (!confirmed && config.adminTotpSecret) {
+      } else if (config.adminTotpSecret) {
         const rGlobal = totpService.verifyToken(currentMfaCode, config.adminTotpSecret);
         confirmed = Boolean(rGlobal && rGlobal.valid);
       }
@@ -1242,8 +1240,7 @@ app.post('/api/admin/security/mfa/verify', requireAdmin, (req, res) => {
   if (user?.totp_enabled && user?.totp_secret) {
     const resUser = totpService.verifyToken(code, user.totp_secret);
     ok = Boolean(resUser && resUser.valid);
-  }
-  if (!ok && config.adminTotpSecret) {
+  } else if (config.adminTotpSecret) {
     const resGlobal = totpService.verifyToken(code, config.adminTotpSecret);
     ok = Boolean(resGlobal && resGlobal.valid);
   }
@@ -1298,7 +1295,7 @@ app.get(['/descubra', '/explore'], (req, res) => {
 // ==========================================
 app.get('/api/me', authMiddleware, (req, res) => {
   const status = userService.isUserActive(req.user);
-  const isAdmin = userService.isUserAdmin(req.user);
+  const isAdmin = req.user?.role === 'ADMIN';
   const mfaRequired = isAdmin && Boolean(req.user?.totp_enabled || config.adminTotpSecret || config.adminMfaEnabled || config.isProduction);
   const userObj = {
     id: req.user.id,
