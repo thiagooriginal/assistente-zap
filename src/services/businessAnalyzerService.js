@@ -1,6 +1,74 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
+const dns = require('node:dns').promises;
+const net = require('node:net');
 const config = require('../config');
 const db = require('../database/db');
+
+function isBlockedPrivateIp(ip) {
+  if (!ip) return true;
+  let clean = String(ip).trim().replace(/^\[|\]$/g, '');
+  const hexMapped = clean.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (hexMapped) {
+    const hi = parseInt(hexMapped[1], 16);
+    const lo = parseInt(hexMapped[2], 16);
+    clean = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  } else if (/^::ffff:\d+\.\d+\.\d+\.\d+$/i.test(clean)) {
+    clean = clean.replace(/^::ffff:/i, '');
+  }
+  if (net.isIPv4(clean)) {
+    const parts = clean.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (net.isIPv6(clean)) {
+    const norm = clean.toLowerCase();
+    if (
+      norm === '::1' ||
+      norm === '::' ||
+      norm.startsWith('fc') ||
+      norm.startsWith('fd') ||
+      /^fe[89ab]/i.test(norm) ||
+      norm.startsWith('::ffff:')
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+async function assertSafePublicUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Protocolo não permitido para análise (SSRF).');
+  }
+  const bareHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (
+    bareHost === 'localhost' ||
+    bareHost.endsWith('.localhost') ||
+    bareHost.endsWith('.local') ||
+    bareHost.endsWith('.internal')
+  ) {
+    throw new Error('Hostname interno ou reservado bloqueado por segurança (SSRF).');
+  }
+  if (net.isIP(bareHost)) {
+    if (isBlockedPrivateIp(bareHost)) {
+      throw new Error('Endereço IP privado ou reservado bloqueado por segurança (SSRF).');
+    }
+    return parsed.toString();
+  }
+  const resolved = await dns.lookup(bareHost, { all: true });
+  if (!resolved || resolved.length === 0 || resolved.some(r => isBlockedPrivateIp(r.address))) {
+    throw new Error('Destino resolve para endereço IP interno ou não autorizado (SSRF).');
+  }
+  return parsed.toString();
+}
 
 let genAI = null;
 
@@ -18,18 +86,20 @@ function getGenAI() {
  * Scrapes readable text from a URL if accessible
  */
 async function fetchPageText(url) {
-  if (!url || !url.startsWith('http')) return '';
+  if (!url || !String(url).trim()) return '';
+  let timeout;
   try {
+    const safeUrl = await assertSafePublicUrl(url);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6000);
-    const res = await fetch(url, {
+    timeout = setTimeout(() => controller.abort(), 6000);
+    const res = await fetch(safeUrl, {
       signal: controller.signal,
+      redirect: 'error',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       },
     });
-    clearTimeout(timeout);
     if (!res.ok) return '';
     const html = await res.text();
     // Clean HTML to rough text
@@ -41,8 +111,13 @@ async function fetchPageText(url) {
       .trim()
       .slice(0, 15000);
   } catch (err) {
+    if (err instanceof TypeError || (err.message && (err.message.includes('SSRF') || err.message.includes('Protocolo') || err.message.includes('Invalid URL')))) {
+      throw err;
+    }
     console.warn(`[BusinessAnalyzer] Não foi possível fazer scrape direto de ${url}: ${err.message}`);
     return '';
+  } finally {
+    if (timeout) clearTimeout(timeout);
   }
 }
 

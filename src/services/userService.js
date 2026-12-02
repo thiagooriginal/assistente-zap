@@ -1,5 +1,6 @@
 const db = require('../database/db');
 const crypto = require('crypto');
+const { logSecurityEvent, AUDIT_EVENTS } = require('./securityAuditService');
 
 /**
  * Clean phone number to digits only
@@ -97,49 +98,170 @@ function updateUser(id, fields = {}) {
 }
 
 /**
- * Generate a 1-click passwordless Magic Link for the dashboard
+ * Generate a 1-click passwordless Magic Link with mandatory expiration
  */
-function generateMagicToken(userId, baseUrl = '') {
-  const existing = db.prepare('SELECT magic_token FROM users WHERE id = ?').get(userId);
-  let token = existing?.magic_token;
+function generateMagicToken(userId, baseUrl = '', expirationMinutes = 30) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = new Date(Date.now() + expirationMinutes * 60 * 1000).toISOString();
 
-  if (!token) {
-    token = crypto.randomBytes(24).toString('hex');
-  }
-
-  // Set magic_token_expires_at to NULL for permanent lifetime
   db.prepare(`
-    UPDATE users 
-    SET magic_token = ?, magic_token_expires_at = NULL 
+    UPDATE users
+    SET magic_token = ?, magic_token_expires_at = ?, updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
-  `).run(token, userId);
+  `).run(token, expiresAt, userId);
+
+  logSecurityEvent({
+    eventType: AUDIT_EVENTS.MAGIC_TOKEN_GENERATED,
+    userId,
+    details: { expirationMinutes, expiresAt },
+  });
 
   const cleanBase = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
   const loginUrl = `${cleanBase}/auth/magic?token=${token}`;
 
   return {
     token,
-    expiresAt: null,
+    expiresAt,
     url: loginUrl,
   };
 }
 
 /**
- * Validate magic token and return user
+ * Validate session token and return user with strict expiration check
+ */
+function getUserBySessionToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const clean = token.trim();
+  const user = db.prepare(`
+    SELECT * FROM users
+    WHERE session_token = ?
+      AND session_expires_at IS NOT NULL
+      AND datetime(session_expires_at) >= datetime('now')
+  `).get(clean);
+  return user || null;
+}
+
+/**
+ * Validate magic login link token and return user with strict expiration check
  */
 function getUserByMagicToken(token) {
-  if (!token) return null;
-  const user = db.prepare('SELECT * FROM users WHERE magic_token = ?').get(token);
+  if (!token || typeof token !== 'string') return null;
+  const user = db.prepare('SELECT * FROM users WHERE magic_token = ?').get(token.trim());
   if (!user) return null;
 
   if (user.magic_token_expires_at) {
     const expires = new Date(user.magic_token_expires_at);
     if (expires < new Date()) {
-      return null; // Expired
+      logSecurityEvent({
+        eventType: AUDIT_EVENTS.MAGIC_TOKEN_EXPIRED,
+        userId: user.id,
+        details: { expiredAt: user.magic_token_expires_at },
+      });
+      return null;
     }
+  } else {
+    return null;
   }
 
   return user;
+}
+
+/**
+ * Single-use: consume magic token immediately after successful exchange
+ */
+function consumeMagicToken(userId) {
+  if (!userId) return;
+  db.prepare(`
+    UPDATE users
+    SET magic_token = NULL,
+        magic_token_expires_at = datetime('now', '-1 minute'),
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(userId);
+}
+
+/**
+ * Create a dedicated persistent session for an authenticated user
+ */
+function createUserSession(userId, durationDays = 7, options = {}) {
+  const sessionToken = crypto.randomBytes(32).toString('hex');
+  const sessionExpiresAt = new Date(Date.now() + durationDays * 24 * 3600 * 1000).toISOString();
+  const mfaVerified = typeof options === 'boolean' ? options : Boolean(options?.mfaVerified);
+  const mfaVerifiedVal = mfaVerified ? 1 : 0;
+
+  db.prepare(`
+    UPDATE users
+    SET session_token = ?,
+        session_expires_at = ?,
+        session_mfa_verified = ?,
+        last_login_at = CURRENT_TIMESTAMP,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(sessionToken, sessionExpiresAt, mfaVerifiedVal, userId);
+
+  return { sessionToken, sessionExpiresAt, mfaVerified };
+}
+
+/**
+ * Update session MFA verification state
+ */
+function setSessionMfaVerified(userId, verified = true) {
+  if (!userId) return;
+  const val = verified ? 1 : 0;
+  return db.prepare(`
+    UPDATE users
+    SET session_mfa_verified = ?,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(val, userId);
+}
+
+/**
+ * Revoke all active sessions and magic tokens for a user
+ */
+function revokeUserTokens(userId) {
+  if (!userId) return;
+  db.prepare(`
+    UPDATE users
+    SET magic_token = NULL,
+        magic_token_expires_at = NULL,
+        session_token = NULL,
+        session_expires_at = NULL,
+        session_mfa_verified = 0,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(userId);
+
+  logSecurityEvent({
+    eventType: AUDIT_EVENTS.SESSION_REVOKED,
+    userId,
+    details: { reason: 'explicit_revocation' },
+  });
+}
+
+/**
+ * Revoke all active sessions and magic tokens globally (or only admins)
+ */
+function revokeAllSessions({ adminOnly = false } = {}) {
+  const where = adminOnly ? "WHERE role = 'ADMIN'" : '';
+  const res = db.prepare(`
+    UPDATE users
+    SET magic_token = NULL,
+        magic_token_expires_at = NULL,
+        session_token = NULL,
+        session_expires_at = NULL,
+        session_mfa_verified = 0,
+        updated_at = CURRENT_TIMESTAMP
+    ${where}
+  `).run();
+
+  logSecurityEvent({
+    eventType: AUDIT_EVENTS.SESSION_REVOKED,
+    status: 'SUCCESS',
+    details: { reason: 'bulk_revocation', adminOnly, changes: res.changes },
+  });
+
+  return res.changes;
 }
 
 /**
@@ -326,16 +448,19 @@ function deleteUser(id) {
 function isUserAdmin(user) {
   if (!user) return false;
   if (user.role === 'ADMIN') return true;
-  if (user.id === 1) return true;
   const clean = cleanPhone(user.phone_number);
-  if (clean.endsWith('951364159')) return true;
+  if (!clean || clean.length < 10) return false;
   try {
     const config = require('../config');
     if (config.authorizedPhone) {
-      const authorized = config.authorizedPhone.split(',').map(cleanPhone).filter(Boolean);
-      if (authorized.some((auth) => clean.endsWith(auth.slice(-8)))) return true;
+      const authorized = config.authorizedPhone.split(',').map(cleanPhone).filter((p) => p.length >= 10);
+      if (authorized.some((auth) => clean === auth || clean === '55' + auth || '55' + clean === auth)) {
+        return true;
+      }
     }
-  } catch (e) {}
+  } catch (e) {
+    console.warn('[UserService] Erro ao verificar authorizedPhone:', e.message);
+  }
   return false;
 }
 
@@ -435,6 +560,12 @@ module.exports = {
   updateUser,
   generateMagicToken,
   getUserByMagicToken,
+  getUserBySessionToken,
+  consumeMagicToken,
+  createUserSession,
+  setSessionMfaVerified,
+  revokeUserTokens,
+  revokeAllSessions,
   isUserActive,
   isUserAdmin,
   getAllUsers,

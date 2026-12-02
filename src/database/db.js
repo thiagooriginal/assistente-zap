@@ -204,7 +204,53 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_business_analyses_niche ON business_analyses(niche);
+
+  CREATE TABLE IF NOT EXISTS schema_migrations (
+    id TEXT PRIMARY KEY,
+    description TEXT,
+    applied_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS security_audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    user_id INTEGER,
+    ip_address TEXT,
+    user_agent TEXT,
+    resource TEXT,
+    status TEXT,
+    details_json TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_security_audit_created ON security_audit_logs(created_at);
+  CREATE INDEX IF NOT EXISTS idx_security_audit_user ON security_audit_logs(user_id);
+
+  CREATE TABLE IF NOT EXISTS rate_limit_entries (
+    key TEXT PRIMARY KEY,
+    count INTEGER NOT NULL DEFAULT 1,
+    reset_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
 `);
+
+function runVersionedMigration(id, description, fn) {
+  const existing = db.prepare('SELECT id FROM schema_migrations WHERE id = ?').get(id);
+  if (existing) return;
+
+  console.log(`[Database Migration] Executando migração ${id} (${description})...`);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    fn();
+    db.prepare('INSERT INTO schema_migrations (id, description) VALUES (?, ?)').run(id, description);
+    db.exec('COMMIT');
+    console.log(`[Database Migration] Migração ${id} concluída com sucesso.`);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch (_) {}
+    console.error(`[Database Migration] Falha na migração ${id}:`, err.message);
+    throw err;
+  }
+}
 
 // 2. Run migrations for existing databases to add user_id column if missing
 function ensureColumnExists(tableName, columnName, columnDef) {
@@ -225,6 +271,14 @@ ensureColumnExists('incomes', 'user_id', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumnExists('scheduled_payments', 'user_id', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumnExists('reminder_logs', 'user_id', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumnExists('appointments', 'google_event_id', 'TEXT');
+ensureColumnExists('users', 'magic_token_expires_at', 'TEXT');
+ensureColumnExists('users', 'session_token', 'TEXT');
+ensureColumnExists('users', 'session_expires_at', 'TEXT');
+ensureColumnExists('users', 'session_mfa_verified', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumnExists('users', 'totp_secret', 'TEXT');
+ensureColumnExists('users', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumnExists('users', 'totp_recovery_codes', 'TEXT');
+ensureColumnExists('users', 'last_login_at', 'TEXT');
 
 try {
   db.exec(`
@@ -232,8 +286,55 @@ try {
     CREATE INDEX IF NOT EXISTS idx_incomes_user ON incomes(user_id);
     CREATE INDEX IF NOT EXISTS idx_payments_user ON scheduled_payments(user_id);
     CREATE INDEX IF NOT EXISTS idx_appointments_google_id ON appointments(google_event_id);
+    CREATE INDEX IF NOT EXISTS idx_users_session ON users(session_token);
   `);
-} catch (e) {}
+} catch (e) {
+  console.warn('[Database] Aviso ao criar índices:', e.message);
+}
+
+runVersionedMigration(
+  '20261103_01_security_hardening_27_protections',
+  'Eliminate permanent magic tokens and initialize security audit trail',
+  () => {
+    db.exec(`
+      UPDATE users
+      SET magic_token = NULL, magic_token_expires_at = NULL
+      WHERE magic_token IS NOT NULL AND magic_token_expires_at IS NULL;
+    `);
+  }
+);
+
+runVersionedMigration(
+  '20261104_02_strict_session_unification',
+  'Enforce session_expires_at on active sessions and purge expired tokens',
+  () => {
+    db.exec(`
+      UPDATE users
+      SET session_token = NULL, session_expires_at = NULL
+      WHERE session_token IS NOT NULL
+        AND (session_expires_at IS NULL OR datetime(session_expires_at) < datetime('now'));
+    `);
+  }
+);
+
+runVersionedMigration(
+  '20261202_01_p0_revoke_all_legacy_sessions',
+  'Invalidate all pre-existing magic tokens and admin/client sessions from main build',
+  () => {
+    db.exec(`
+      UPDATE users
+      SET magic_token = NULL,
+          magic_token_expires_at = NULL,
+          session_token = NULL,
+          session_expires_at = NULL,
+          session_mfa_verified = 0;
+    `);
+    db.prepare(`
+      INSERT INTO security_audit_logs (event_type, status, details_json)
+      VALUES ('LEGACY_SESSIONS_INVALIDATED', 'SUCCESS', ?)
+    `).run(JSON.stringify({ reason: 'p0_admin_security_cutover' }));
+  }
+);
 
 // 3. Ensure Master Admin user exists (phone: 5511951364159)
 try {
@@ -245,7 +346,9 @@ try {
   if (fs.existsSync(config.googleTokenPath)) {
     try {
       googleTokenStr = fs.readFileSync(config.googleTokenPath, 'utf8');
-    } catch (e) {}
+    } catch (e) {
+      console.warn('[Database] Aviso ao ler google_token.json:', e.message);
+    }
   }
 
   if (!existingUser) {
