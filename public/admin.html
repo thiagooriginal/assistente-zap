@@ -1051,7 +1051,7 @@
             </div>
             <p class="text-xs text-zinc-400 mt-0.5">Troque seu autenticador TOTP mantendo o acesso atual válido até confirmar o novo código.</p>
           </div>
-          <button id="btnOpenMfaRotate" onclick="openMfaRotation()" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-extrabold text-white transition">
+          <button id="btnOpenMfaRotate" onclick="openMfaRotation()" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-extrabold text-white transition">
             Trocar autenticador
           </button>
         </div>
@@ -1069,7 +1069,7 @@
             <button id="btnStartMfaRotate" onclick="startMfaRotation()" class="px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-extrabold text-white transition shrink-0">
               Gerar novo autenticador
             </button>
-            <button id="btnCancelMfaStep1" onclick="cancelMfaRotation()" class="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold text-zinc-300 transition shrink-0">
+            <button id="btnCancelMfaStep1" onclick="cancelMfaRotation()" class="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-zinc-300 transition shrink-0">
               Cancelar
             </button>
           </div>
@@ -1115,10 +1115,10 @@
 
           <div class="flex flex-col sm:flex-row gap-2 pt-1">
             <input id="mfaNewConfirmCodeInput" type="text" autocomplete="one-time-code" inputmode="numeric" maxlength="6" placeholder="Código de 6 dígitos do NOVO autenticador" class="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-emerald-500">
-            <button id="btnConfirmMfaRotate" onclick="confirmMfaRotation()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-extrabold text-white transition shrink-0">
+            <button id="btnConfirmMfaRotate" onclick="confirmMfaRotation()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-extrabold text-white transition shrink-0">
               Confirmar novo autenticador
             </button>
-            <button id="btnCancelMfaStep2" onclick="cancelMfaRotation()" class="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold text-zinc-300 transition shrink-0">
+            <button id="btnCancelMfaStep2" onclick="cancelMfaRotation()" class="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-zinc-300 transition shrink-0">
               Desistir da troca
             </button>
           </div>
@@ -1894,6 +1894,7 @@
     // MFA ROTATION (TROCAR AUTENTICADOR)
     // -------------------------------------------------------------
     let pendingMfaRotationData = null;
+    let isMfaConfirmInFlight = false;
 
     function setMfaRotateFeedback(message, tone = 'info') {
       const el = document.getElementById('mfaRotateFeedback');
@@ -1906,10 +1907,29 @@
       const styles = {
         success: 'p-3 rounded-xl text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30',
         error: 'p-3 rounded-xl text-xs font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/30',
+        warning: 'p-3 rounded-xl text-xs font-semibold bg-amber-500/15 text-amber-200 border border-amber-500/40',
         info: 'p-3 rounded-xl text-xs font-semibold bg-zinc-800/80 text-zinc-300 border border-zinc-700',
       };
       el.className = styles[tone] || styles.info;
       el.textContent = message;
+    }
+
+    function setMfaConfirmInFlight(inFlight) {
+      isMfaConfirmInFlight = Boolean(inFlight);
+      const btnConfirm = document.getElementById('btnConfirmMfaRotate');
+      const btnCancel2 = document.getElementById('btnCancelMfaStep2');
+      const btnCancel1 = document.getElementById('btnCancelMfaStep1');
+      const btnOpen = document.getElementById('btnOpenMfaRotate');
+      const newInput = document.getElementById('mfaNewConfirmCodeInput');
+
+      if (btnConfirm) {
+        btnConfirm.disabled = isMfaConfirmInFlight;
+        btnConfirm.textContent = isMfaConfirmInFlight ? 'Confirmando...' : 'Confirmar novo autenticador';
+      }
+      if (btnCancel2) btnCancel2.disabled = isMfaConfirmInFlight;
+      if (btnCancel1) btnCancel1.disabled = isMfaConfirmInFlight;
+      if (btnOpen) btnOpen.disabled = isMfaConfirmInFlight;
+      if (newInput) newInput.disabled = isMfaConfirmInFlight;
     }
 
     function clearMfaRotationState() {
@@ -1955,6 +1975,7 @@
     }
 
     function openMfaRotation() {
+      if (isMfaConfirmInFlight) return;
       clearMfaRotationState();
       setMfaRotateFeedback('');
       const step1 = document.getElementById('mfaRotateStep1');
@@ -1963,6 +1984,7 @@
     }
 
     function cancelMfaRotation() {
+      if (isMfaConfirmInFlight) return;
       clearMfaRotationState();
       setMfaRotateFeedback('Troca cancelada. Seu autenticador atual permanece ativo e válido.', 'info');
     }
@@ -2023,6 +2045,7 @@
     }
 
     async function confirmMfaRotation() {
+      if (isMfaConfirmInFlight) return;
       const codeInput = document.getElementById('mfaNewConfirmCodeInput');
       const code = String(codeInput?.value || '').trim();
       if (!/^\d{6}$/.test(code)) {
@@ -2030,8 +2053,8 @@
         return;
       }
 
-      const btn = document.getElementById('btnConfirmMfaRotate');
-      if (btn) btn.disabled = true;
+      setMfaConfirmInFlight(true);
+      setMfaRotateFeedback('Confirmando novo autenticador...', 'info');
 
       try {
         const res = await authFetch('/api/admin/security/mfa/verify-setup', {
@@ -2039,7 +2062,18 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code })
         });
-        const json = await res.json();
+        let json = null;
+        try {
+          json = await res.json();
+        } catch (_) {
+          json = null;
+        }
+
+        if (res.status >= 500 || !json) {
+          setMfaRotateFeedback('Resultado indeterminado: a conexão ou resposta do servidor foi interrompida durante a confirmação. A troca pode já ter sido gravada; verifique tentando entrar novamente antes de repetir.', 'warning');
+          return;
+        }
+
         if (!res.ok || !json.success) {
           setMfaRotateFeedback(json.error || 'Código do novo autenticador inválido.', 'error');
           return;
@@ -2049,9 +2083,9 @@
         setMfaRotateFeedback('Novo autenticador confirmado! Os códigos de recuperação foram ocultados permanentemente e o autenticador anterior foi invalidado.', 'success');
         await loadAdminMfaStatus();
       } catch (e) {
-        setMfaRotateFeedback('Erro de comunicação ao confirmar o novo autenticador.', 'error');
+        setMfaRotateFeedback('Resultado indeterminado: a conexão caiu enquanto a confirmação estava em andamento. A troca pode já ter sido gravada no servidor; verifique antes de tentar novamente.', 'warning');
       } finally {
-        if (btn) btn.disabled = false;
+        setMfaConfirmInFlight(false);
       }
     }
 
