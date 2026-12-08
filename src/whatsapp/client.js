@@ -243,9 +243,28 @@ async function startWhatsAppBot() {
   return sock;
 }
 
+/**
+ * Envio para o outbox: ao contrário de sendWhatsAppMessage, lança erro quando
+ * não há socket, o destino é inválido ou o Baileys falha, para o worker
+ * poder registrar a falha e tentar de novo.
+ */
+async function sendWhatsAppMessageStrict(phoneDigits, text) {
+  const clean = String(phoneDigits || '').replace(/\D/g, '');
+  if (clean.length < 10) throw new Error('Destinatário inválido para WhatsApp.');
+  if (!currentSock || !currentSock.user) throw new Error('WhatsApp sem socket conectado.');
+  const finalJid = `${clean}@s.whatsapp.net`;
+  const sent = await currentSock.sendMessage(finalJid, { text });
+  if (!sent?.key?.id) throw new Error('Baileys não confirmou o envio (sem key.id).');
+  try {
+    db.prepare('INSERT OR IGNORE INTO processed_messages (id, sender_jid) VALUES (?, ?)').run(sent.key.id, finalJid);
+  } catch (_) {}
+  return sent.key.id;
+}
+
 module.exports = {
   startWhatsAppBot,
   sendWhatsAppMessage,
+  sendWhatsAppMessageStrict,
   getTargetJid,
   isWhatsAppConnected: () => Boolean(currentSock && currentSock.user),
   getWhatsAppUser: () => currentSock?.user || null,

@@ -1,5 +1,6 @@
 const config = require('../config');
 const db = require('../database/db');
+const notificationOutbox = require('./notificationOutbox');
 
 function getHeaders() {
   return {
@@ -294,59 +295,130 @@ async function getPayment(paymentId) {
   return await asaasRequest(`/payments/${paymentId}`);
 }
 
+const PAID_EVENTS = new Set(['PAYMENT_CONFIRMED', 'PAYMENT_RECEIVED']);
+
+function buildPaymentConfirmedMessage(name, value) {
+  const val = Number(value || 0).toFixed(2).replace('.', ',');
+  return (
+    `🎉 *PAGAMENTO CONFIRMADO!* 🚀\n\n` +
+    `Olá, *${name || 'Cliente'}*! Confirmamos o recebimento do seu pagamento de *R$ ${val}* via Asaas.\n\n` +
+    `Seu Agente de Inteligência Artificial da RAIA RH foi ativado com sucesso!\n\n` +
+    `Nossa equipe de suporte técnico e engenharia de IA entrará em contato em instantes para os ajustes finais do seu fluxo de atendimento.\n\n` +
+    `Dúvidas? Basta responder esta mensagem!`
+  );
+}
+
 /**
- * Process incoming Asaas Webhook event
+ * Chave de idempotência: o `id` do evento enviado pelo Asaas (evt_...).
+ * Se um payload antigo vier sem id, usa evento + cobrança + status.
  */
-async function handleWebhookEvent(eventData) {
-  const event = eventData.event;
-  const payment = eventData.payment;
+function resolveEventId(eventData, event, payment) {
+  const raw = typeof eventData.id === 'string' ? eventData.id.trim() : '';
+  if (raw) return raw.slice(0, 200);
+  console.warn('[Asaas Webhook] Evento sem id; usando chave derivada para idempotência.');
+  return `derived:${event}:${payment.id}:${payment.status || ''}`;
+}
 
-  console.log(`[Asaas Webhook] Evento recebido: ${event} para cobrança ID: ${payment?.id}`);
+/**
+ * Processa um evento de webhook do Asaas.
+ * Síncrono e transacional: registra o evento (idempotência), atualiza a
+ * cobrança e, se for pagamento, enfileira a confirmação no outbox. Lança erro
+ * se qualquer gravação falhar (nada é gravado), para o webhook responder 500 e
+ * o Asaas reenviar.
+ */
+function handleWebhookEvent(eventData) {
+  const event = typeof eventData?.event === 'string' ? eventData.event : '';
+  const payment = eventData?.payment;
 
-  if (!payment || !payment.id) {
-    return { received: true, ignored: true };
+  if (!event || !payment || !payment.id) {
+    console.log(`[Asaas Webhook] Evento ignorado (sem cobrança): ${event || 'desconhecido'}`);
+    return { received: true, ignored: true, enqueued: false };
   }
 
-  // Update local DB
-  const isPaid = event === 'PAYMENT_RECEIVED' || event === 'PAYMENT_CONFIRMED';
-  const paidAt = isPaid ? new Date().toISOString() : null;
+  const paymentId = String(payment.id);
+  const eventId = resolveEventId(eventData, event, payment);
+  const isPaid = PAID_EVENTS.has(event);
+  const newStatus = String(payment.status || event);
+  const netValue = payment.netValue ?? payment.value ?? null;
 
+  console.log(`[Asaas Webhook] Evento recebido: ${event} para cobrança ID: ${paymentId}`);
+
+  let duplicate = false;
+  let enqueued = false;
+
+  db.exec('BEGIN IMMEDIATE');
   try {
-    const existing = db.prepare('SELECT id, customer_phone, customer_name FROM asaas_payments WHERE asaas_id = ?').get(payment.id);
-    if (existing) {
-      db.prepare(`
-        UPDATE asaas_payments
-        SET status = ?, net_value = ?, paid_at = COALESCE(?, paid_at)
-        WHERE asaas_id = ?
-      `).run(payment.status || event, payment.netValue || payment.value, paidAt, payment.id);
+    const ins = db.prepare(`
+      INSERT OR IGNORE INTO asaas_webhook_events (event_id, event_type, payment_id) VALUES (?, ?, ?)
+    `).run(eventId, event, paymentId);
+
+    if (ins.changes === 0) {
+      duplicate = true;
     } else {
-      db.prepare(`
-        INSERT INTO asaas_payments (
-          asaas_id, customer_id, value, net_value, billing_type, status,
-          description, invoice_url, paid_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        payment.id,
-        payment.customer,
-        payment.value,
-        payment.netValue || payment.value,
-        payment.billingType,
-        payment.status || event,
-        payment.description || null,
-        payment.invoiceUrl || null,
-        paidAt
-      );
+      const existing = db.prepare('SELECT id FROM asaas_payments WHERE asaas_id = ?').get(paymentId);
+      if (existing) {
+        // Não rebaixa RECEIVED para CONFIRMED se os eventos chegarem fora de ordem.
+        db.prepare(`
+          UPDATE asaas_payments
+          SET status = CASE
+                WHEN status IN ('RECEIVED', 'RECEIVED_IN_CASH') AND ? = 'CONFIRMED' THEN status
+                ELSE ?
+              END,
+              net_value = COALESCE(?, net_value),
+              paid_at = COALESCE(paid_at, ?)
+          WHERE asaas_id = ?
+        `).run(newStatus, newStatus, netValue, isPaid ? new Date().toISOString() : null, paymentId);
+      } else {
+        db.prepare(`
+          INSERT INTO asaas_payments (
+            asaas_id, customer_id, value, net_value, billing_type, status,
+            description, invoice_url, paid_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          paymentId,
+          payment.customer ?? null,
+          payment.value ?? null,
+          netValue,
+          payment.billingType ?? null,
+          newStatus,
+          payment.description ?? null,
+          payment.invoiceUrl ?? null,
+          isPaid ? new Date().toISOString() : null
+        );
+      }
+
+      if (isPaid) {
+        const row = db.prepare('SELECT customer_name, customer_phone, value FROM asaas_payments WHERE asaas_id = ?').get(paymentId);
+        const phone = String(row?.customer_phone || '').replace(/\D/g, '');
+        if (phone) {
+          // Uma confirmação por cobrança: CONFIRMED e RECEIVED usam a mesma chave.
+          enqueued = notificationOutbox.enqueue({
+            dedupeKey: `asaas:payment_paid:${paymentId}`,
+            recipient: phone,
+            messageText: buildPaymentConfirmedMessage(row.customer_name, payment.value ?? row.value),
+          });
+        }
+      }
     }
-  } catch (dbErr) {
-    console.error('[Asaas Webhook] Erro ao atualizar DB:', dbErr.message);
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch (_) {}
+    console.error('[Asaas Webhook] Falha na gravação; evento não registrado:', err.message);
+    throw err;
+  }
+
+  if (duplicate) {
+    console.log(`[Asaas Webhook] Evento duplicado ignorado: ${eventId}`);
   }
 
   return {
     received: true,
     event,
-    paymentId: payment.id,
+    paymentId,
     status: payment.status,
     isPaid,
+    duplicate,
+    enqueued,
   };
 }
 
