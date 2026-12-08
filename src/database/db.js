@@ -10,6 +10,9 @@ if (!fs.existsSync(dataDir)) {
 }
 
 const db = new DatabaseSync(config.dbPath);
+// Espera até 5 s por um lock em vez de falhar na hora com SQLITE_BUSY
+// (relevante quando dois processos usam o mesmo arquivo, ex.: durante um deploy).
+db.exec('PRAGMA busy_timeout = 5000');
 
 // 1. Initialize core tables
 db.exec(`
@@ -198,6 +201,7 @@ db.exec(`
     attempts INTEGER NOT NULL DEFAULT 0,
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     locked_at INTEGER,
+    locked_by TEXT,
     last_error TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     sent_at TEXT
@@ -308,6 +312,7 @@ ensureColumnExists('users', 'totp_recovery_codes', 'TEXT');
 ensureColumnExists('users', 'totp_pending_secret', 'TEXT');
 ensureColumnExists('users', 'totp_pending_recovery_codes', 'TEXT');
 ensureColumnExists('users', 'last_login_at', 'TEXT');
+ensureColumnExists('notification_outbox', 'locked_by', 'TEXT');
 
 try {
   db.exec(`
