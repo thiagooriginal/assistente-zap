@@ -1,16 +1,23 @@
 // Processo filho usado por notification_outbox_workers.test.js.
 // Simula uma instância do app usando o mesmo arquivo SQLite (DB_PATH).
 // Modos:
-//   crash   - reivindica a 1ª notificação, trava no envio e morre (exit 9).
-//   restart - sobe o worker com start(), como no boot do app, e encerra.
-//   worker  - espera START_AT e roda processOnce (dois desses disputam as linhas).
+//   crash         - reivindica a 1ª notificação, trava no envio e morre (fica SENDING).
+//   timeout-crash - reivindica a 1ª notificação, passa do timeout (fica UNCERTAIN) e morre.
+//   restart       - sobe o worker com start(), como no boot do app, e encerra.
+//   worker        - espera START_AT e processa até esvaziar (dois desses disputam as linhas).
 const fs = require('fs');
 const notificationOutbox = require('../../src/services/notificationOutbox');
 
 const mode = process.env.CHILD_MODE;
 const logFile = process.env.SEND_LOG;
 const sendDelayMs = Number(process.env.SEND_DELAY_MS || 0);
-const nowOffsetMs = Number(process.env.NOW_OFFSET_MS || 0);
+const opt = (name) => (process.env[name] ? Number(process.env[name]) : undefined);
+const processOptions = {
+  staleLockMs: opt('STALE_LOCK_MS'),
+  sendTimeoutMs: opt('SEND_TIMEOUT_MS'),
+  limit: opt('BATCH_LIMIT'),
+};
+for (const k of Object.keys(processOptions)) if (processOptions[k] === undefined) delete processOptions[k];
 
 function logSend(recipient) {
   fs.appendFileSync(logFile, `${process.pid} ${recipient}\n`);
@@ -22,21 +29,24 @@ async function slowSend(recipient) {
   return 'msg_ficticia';
 }
 
+const hang = () => new Promise(() => {});
+
 async function main() {
   if (mode === 'crash') {
-    const hang = () => new Promise(() => {});
     notificationOutbox.processOnce({ send: hang, limit: 1 });
     setTimeout(() => process.exit(9), 200);
     return;
   }
 
+  if (mode === 'timeout-crash') {
+    await notificationOutbox.processOnce({ send: hang, limit: 1, sendTimeoutMs: 50 });
+    process.exit(9);
+  }
+
   if (mode === 'restart') {
     // Mesmo caminho do boot: start() dispara processamento imediato.
-    notificationOutbox.start({ send: slowSend, intervalMs: 60 * 60 * 1000 });
+    notificationOutbox.start({ send: slowSend, intervalMs: 60 * 60 * 1000, ...processOptions });
     await new Promise((r) => setTimeout(r, 500));
-    if (nowOffsetMs) {
-      await notificationOutbox.processOnce({ send: slowSend, now: Date.now() + nowOffsetMs });
-    }
     notificationOutbox.stop();
     process.stdout.write(JSON.stringify({ workerId: notificationOutbox.WORKER_ID }));
     return;
@@ -45,13 +55,15 @@ async function main() {
   if (mode === 'worker') {
     const startAt = Number(process.env.START_AT);
     await new Promise((r) => setTimeout(r, Math.max(0, startAt - Date.now())));
-    let total = 0;
+    const total = { sent: 0, movedToReview: 0, uncertain: 0 };
     for (;;) {
-      const res = await notificationOutbox.processOnce({ send: slowSend, limit: 5 });
-      total += res.sent;
-      if (res.sent === 0 && res.failed === 0) break;
+      const res = await notificationOutbox.processOnce({ send: slowSend, ...processOptions });
+      total.sent += res.sent;
+      total.movedToReview += res.movedToReview;
+      total.uncertain += res.uncertain;
+      if (res.sent === 0 && res.failed === 0 && res.uncertain === 0 && res.review === 0) break;
     }
-    process.stdout.write(JSON.stringify({ pid: process.pid, sent: total }));
+    process.stdout.write(JSON.stringify({ pid: process.pid, ...total }));
     return;
   }
 

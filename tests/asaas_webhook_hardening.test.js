@@ -184,8 +184,10 @@ describe('Webhook Asaas endurecido', () => {
     const calls = [];
     const failing = async (to) => { calls.push(to); throw new Error('WhatsApp sem socket conectado.'); };
     const t0 = 1_000_000;
-    const first = await notificationOutbox.processOnce({ send: failing, now: t0 });
-    assert.deepEqual(first, { sent: 0, failed: 1 });
+    const at = (t) => () => t;
+    const first = await notificationOutbox.processOnce({ send: failing, clock: at(t0) });
+    assert.equal(first.sent, 0);
+    assert.equal(first.failed, 1);
     let row = outboxFor('pay_wafail')[0];
     assert.equal(row.status, 'PENDING');
     assert.equal(row.attempts, 1);
@@ -193,24 +195,24 @@ describe('Webhook Asaas endurecido', () => {
     assert.equal(row.next_attempt_at, t0 + notificationOutbox.backoffMs(1));
 
     // Antes do backoff vencer, não tenta de novo.
-    const early = await notificationOutbox.processOnce({ send: failing, now: t0 + 1000 });
-    assert.deepEqual(early, { sent: 0, failed: 0 });
+    const early = await notificationOutbox.processOnce({ send: failing, clock: at(t0 + 1000) });
+    assert.equal(early.sent + early.failed, 0);
 
     const ok = async (to) => { calls.push(to); return 'msg_ficticia'; };
-    const second = await notificationOutbox.processOnce({ send: ok, now: row.next_attempt_at });
-    assert.deepEqual(second, { sent: 1, failed: 0 });
+    const second = await notificationOutbox.processOnce({ send: ok, clock: at(row.next_attempt_at) });
+    assert.equal(second.sent, 1);
     row = outboxFor('pay_wafail')[0];
     assert.equal(row.status, 'SENT');
     assert.equal(row.attempts, 2);
     assert.deepEqual(calls, [FAKE_PHONE, FAKE_PHONE]);
 
     // Depois de SENT, nada é reenviado.
-    const third = await notificationOutbox.processOnce({ send: ok, now: row.next_attempt_at + 10 * 3600 * 1000 });
+    const third = await notificationOutbox.processOnce({ send: ok, clock: at(row.next_attempt_at + 10 * 3600 * 1000) });
     assert.equal(third.sent, 0);
 
     // Esgotadas as tentativas, a linha vai para FAILED.
     db.prepare(`INSERT INTO notification_outbox (dedupe_key, recipient, message_text) VALUES ('teste:esgota', ?, 'x')`).run(FAKE_PHONE);
-    const res = await notificationOutbox.processOnce({ send: failing, now: t0, maxAttempts: 1 });
+    const res = await notificationOutbox.processOnce({ send: failing, clock: at(t0), maxAttempts: 1 });
     assert.equal(res.failed, 1);
     assert.equal(db.prepare("SELECT status FROM notification_outbox WHERE dedupe_key = 'teste:esgota'").get().status, 'FAILED');
   });

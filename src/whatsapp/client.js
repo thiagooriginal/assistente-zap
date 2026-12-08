@@ -246,15 +246,39 @@ async function startWhatsAppBot() {
 /**
  * Envio para o outbox: ao contrário de sendWhatsAppMessage, lança erro quando
  * não há socket, o destino é inválido ou o Baileys falha, para o worker
- * poder registrar a falha e tentar de novo.
+ * poder registrar a falha.
+ *
+ * Classificação para o outbox (só falha comprovada permite nova tentativa):
+ *   - erro antes de chamar o Baileys (destino inválido, sem socket): não saiu;
+ *   - Boom 428 "Connection Closed": o Baileys lança quando o socket não está
+ *     aberto antes da escrita ou cai durante uma consulta anterior ao envio
+ *     (Socket/socket.js, sendRawMessage e waitForMessage): não saiu;
+ *   - qualquer outro erro do sendMessage é ambíguo. Ex.: o 408 "Timed Out" do
+ *     promiseTimeout em volta do ws.send pode ocorrer com os bytes já saindo.
+ *     Recebe outcome = 'unknown' e a notificação vai para REVIEW;
+ *   - sendMessage resolveu sem key.id: também outcome = 'unknown'.
  */
+function isProvenNotSent(err) {
+  return Boolean(err?.isBoom && err?.output?.statusCode === 428);
+}
+
 async function sendWhatsAppMessageStrict(phoneDigits, text) {
   const clean = String(phoneDigits || '').replace(/\D/g, '');
   if (clean.length < 10) throw new Error('Destinatário inválido para WhatsApp.');
   if (!currentSock || !currentSock.user) throw new Error('WhatsApp sem socket conectado.');
   const finalJid = `${clean}@s.whatsapp.net`;
-  const sent = await currentSock.sendMessage(finalJid, { text });
-  if (!sent?.key?.id) throw new Error('Baileys não confirmou o envio (sem key.id).');
+  let sent;
+  try {
+    sent = await currentSock.sendMessage(finalJid, { text });
+  } catch (err) {
+    if (!isProvenNotSent(err)) err.outcome = 'unknown';
+    throw err;
+  }
+  if (!sent?.key?.id) {
+    const err = new Error('Baileys resolveu o envio sem key.id; resultado indeterminado.');
+    err.outcome = 'unknown';
+    throw err;
+  }
   try {
     db.prepare('INSERT OR IGNORE INTO processed_messages (id, sender_jid) VALUES (?, ?)').run(sent.key.id, finalJid);
   } catch (_) {}
@@ -265,6 +289,7 @@ module.exports = {
   startWhatsAppBot,
   sendWhatsAppMessage,
   sendWhatsAppMessageStrict,
+  isProvenNotSent,
   getTargetJid,
   isWhatsAppConnected: () => Boolean(currentSock && currentSock.user),
   getWhatsAppUser: () => currentSock?.user || null,
