@@ -249,30 +249,30 @@ async function startWhatsAppBot() {
  * poder registrar a falha.
  *
  * Classificação para o outbox (só falha comprovada permite nova tentativa):
- *   - erro antes de chamar o Baileys (destino inválido, sem socket): não saiu;
- *   - Boom 428 "Connection Closed": o Baileys lança quando o socket não está
- *     aberto antes da escrita ou cai durante uma consulta anterior ao envio
- *     (Socket/socket.js, sendRawMessage e waitForMessage): não saiu;
- *   - qualquer outro erro do sendMessage é ambíguo. Ex.: o 408 "Timed Out" do
- *     promiseTimeout em volta do ws.send pode ocorrer com os bytes já saindo.
- *     Recebe outcome = 'unknown' e a notificação vai para REVIEW;
+ *   - erro lançado por esta função ANTES de chamar o Baileys (destino
+ *     inválido, sem socket, socket com ws fechado): nada foi entregue ao
+ *     Baileys, então a mensagem não saiu;
+ *   - QUALQUER erro do sendMessage, inclusive o Boom 428 "Connection Closed",
+ *     recebe outcome = 'unknown' e a notificação vai para REVIEW. No rc14 o 428
+ *     do caminho de texto ocorre antes da escrita do stanza, mas o erro não
+ *     carrega a origem, a versão instalada não é fixada (Dockerfile usa
+ *     npm install e o package.json aceita ^7.0.0-rc.14) e isso não foi
+ *     verificado com o Baileys real;
  *   - sendMessage resolveu sem key.id: também outcome = 'unknown'.
  */
-function isProvenNotSent(err) {
-  return Boolean(err?.isBoom && err?.output?.statusCode === 428);
-}
-
-async function sendWhatsAppMessageStrict(phoneDigits, text) {
+async function sendViaSocket(sock, phoneDigits, text) {
   const clean = String(phoneDigits || '').replace(/\D/g, '');
   if (clean.length < 10) throw new Error('Destinatário inválido para WhatsApp.');
-  if (!currentSock || !currentSock.user) throw new Error('WhatsApp sem socket conectado.');
+  if (!sock || !sock.user) throw new Error('WhatsApp sem socket conectado.');
+  if (sock.ws && sock.ws.isOpen === false) throw new Error('WhatsApp com conexão fechada; envio não iniciado.');
   const finalJid = `${clean}@s.whatsapp.net`;
   let sent;
   try {
-    sent = await currentSock.sendMessage(finalJid, { text });
+    sent = await sock.sendMessage(finalJid, { text });
   } catch (err) {
-    if (!isProvenNotSent(err)) err.outcome = 'unknown';
-    throw err;
+    const wrapped = err instanceof Error ? err : new Error(String(err));
+    wrapped.outcome = 'unknown';
+    throw wrapped;
   }
   if (!sent?.key?.id) {
     const err = new Error('Baileys resolveu o envio sem key.id; resultado indeterminado.');
@@ -285,11 +285,15 @@ async function sendWhatsAppMessageStrict(phoneDigits, text) {
   return sent.key.id;
 }
 
+function sendWhatsAppMessageStrict(phoneDigits, text) {
+  return sendViaSocket(currentSock, phoneDigits, text);
+}
+
 module.exports = {
   startWhatsAppBot,
   sendWhatsAppMessage,
   sendWhatsAppMessageStrict,
-  isProvenNotSent,
+  sendViaSocket,
   getTargetJid,
   isWhatsAppConnected: () => Boolean(currentSock && currentSock.user),
   getWhatsAppUser: () => currentSock?.user || null,
