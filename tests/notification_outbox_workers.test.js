@@ -254,7 +254,52 @@ describe('Outbox: horários, resultado indeterminado, reinício e concorrência'
     assert.deepEqual(statuses.map((s) => ({ ...s })), [{ status: 'SENT', n: N }]);
   });
 
-  test('9. worker sem a trava não conclui a linha de outro worker', async () => {
+  test('9. seleção desatualizada: A não envia linha que B já tentou e reagendou; a próxima falha conta a 2ª tentativa', async () => {
+    const log = path.join(tempDir, 'stale-select.log');
+    notificationOutbox.enqueue({ dedupeKey: 'stale:a0', recipient: fakePhone(7000), messageText: 'x' });
+    notificationOutbox.enqueue({ dedupeKey: 'stale:x', recipient: fakePhone(7001), messageText: 'x' });
+    holdOthers('stale:');
+
+    const sendsByA = [];
+    let bResult = null;
+    // A seleciona [a0, x] e pega a0. Durante o envio de a0, o worker B (outro
+    // processo) pega x, falha e agenda o backoff. Depois A retoma o lote em x.
+    const sendA = async (to) => {
+      sendsByA.push(to);
+      if (to === fakePhone(7000)) {
+        const b = await runChild({ CHILD_MODE: 'fail', SEND_LOG: log });
+        assert.equal(b.code, 0, b.err);
+        bResult = lastJson(b.out);
+      }
+      return 'id';
+    };
+    const resA = await notificationOutbox.processOnce({ send: sendA, workerId: 'worker-A' });
+
+    assert.equal(bResult.failed, 1, 'B deve ter tentado x e falhado');
+    assert.deepEqual(readLog(log).map((l) => l.split(' ')[1]), [fakePhone(7001)]);
+    assert.deepEqual(sendsByA, [fakePhone(7000)], 'A não pode chamar o envio de x antes do vencimento');
+    assert.equal(resA.sent, 1);
+    assert.equal(resA.failed, 0);
+
+    const afterB = row('stale:x');
+    assert.equal(afterB.status, 'PENDING');
+    assert.equal(afterB.attempts, 1);
+    assert.equal(afterB.locked_by, null);
+    assert.ok(afterB.next_attempt_at > Date.now(), 'backoff de B ainda não venceu');
+
+    // Depois do vencimento, a próxima falha registra a 2ª tentativa com o backoff dela.
+    const failAt = afterB.next_attempt_at;
+    const failing = async () => { throw new Error('WhatsApp sem socket conectado.'); };
+    const resLater = await notificationOutbox.processOnce({ send: failing, workerId: 'worker-A', clock: () => failAt });
+    assert.equal(resLater.failed, 1);
+    const afterSecond = row('stale:x');
+    assert.equal(afterSecond.status, 'PENDING');
+    assert.equal(afterSecond.attempts, 2);
+    assert.equal(afterSecond.next_attempt_at, failAt + notificationOutbox.backoffMs(2));
+    assert.equal(notificationOutbox.backoffMs(2), 2 * notificationOutbox.backoffMs(1));
+  });
+
+  test('10. worker sem a trava não conclui a linha de outro worker', async () => {
     notificationOutbox.enqueue({ dedupeKey: 'owner:1', recipient: fakePhone(9002), messageText: 'x' });
     holdOthers('owner:');
     const res = await notificationOutbox.processOnce({

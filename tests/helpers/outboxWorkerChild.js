@@ -3,6 +3,7 @@
 // Modos:
 //   crash         - reivindica a 1ª notificação, trava no envio e morre (fica SENDING).
 //   timeout-crash - reivindica a 1ª notificação, passa do timeout (fica UNCERTAIN) e morre.
+//   fail          - processa as vencidas uma vez com envio que falha de forma comprovada.
 //   restart       - sobe o worker com start(), como no boot do app, e encerra.
 //   worker        - espera START_AT e processa até esvaziar (dois desses disputam as linhas).
 const fs = require('fs');
@@ -41,6 +42,17 @@ async function main() {
   if (mode === 'timeout-crash') {
     await notificationOutbox.processOnce({ send: hang, limit: 1, sendTimeoutMs: 50 });
     process.exit(9);
+  }
+
+  if (mode === 'fail') {
+    // Worker que processa o que estiver vencido e falha de forma comprovada.
+    const failing = async (recipient) => {
+      logSend(recipient);
+      throw new Error('WhatsApp sem socket conectado.');
+    };
+    const res = await notificationOutbox.processOnce({ send: failing, ...processOptions });
+    process.stdout.write(JSON.stringify(res));
+    return;
   }
 
   if (mode === 'restart') {

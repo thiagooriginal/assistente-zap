@@ -30,6 +30,11 @@ const db = require('../database/db');
 //
 // Horários: cada reivindicação, falha e prazo de nova tentativa usa o relógio
 // no próprio momento (clock()), nunca o início da rodada.
+//
+// Reivindicação: a seleção do lote é só uma lista de IDs candidatos. O UPDATE
+// que reivindica revalida status = 'PENDING' e next_attempt_at <= agora, e o
+// RETURNING devolve destinatário, texto e tentativas da linha atual, já que
+// outro worker pode ter processado a linha desde a seleção.
 
 const DEFAULT_MAX_ATTEMPTS = 8;
 const BASE_BACKOFF_MS = 60 * 1000;
@@ -145,19 +150,26 @@ async function processOnce(options = {}) {
       console.warn(`[Outbox] ${result.movedToReview} notificação(ões) movida(s) para REVIEW: resultado indeterminado.`);
     }
 
-    const due = db.prepare(`
-      SELECT id, recipient, message_text, attempts FROM notification_outbox
+    // A seleção traz só os IDs candidatos: pode ficar desatualizada enquanto
+    // outro worker processa a mesma linha durante este lote.
+    const candidates = db.prepare(`
+      SELECT id FROM notification_outbox
       WHERE status = 'PENDING' AND next_attempt_at <= ?
       ORDER BY id ASC LIMIT ?
     `).all(clock(), limit);
 
-    for (const row of due) {
-      // Reivindicação atômica com o horário real deste momento.
-      const claimed = db.prepare(`
-        UPDATE notification_outbox SET status = 'SENDING', locked_at = ?, locked_by = ?
-        WHERE id = ? AND status = 'PENDING'
-      `).run(clock(), workerId, row.id);
-      if (claimed.changes === 0) continue;
+    const claimStmt = db.prepare(`
+      UPDATE notification_outbox SET status = 'SENDING', locked_at = ?, locked_by = ?
+      WHERE id = ? AND status = 'PENDING' AND next_attempt_at <= ?
+      RETURNING id, recipient, message_text, attempts
+    `);
+
+    for (const candidate of candidates) {
+      // Reivindicação atômica: revalida status e vencimento no horário atual e
+      // devolve a linha como está agora (destinatário, texto, tentativas).
+      const now = clock();
+      const row = claimStmt.get(now, workerId, candidate.id, now);
+      if (!row) continue;
 
       const settled = (async () => send(row.recipient, row.message_text))().then(
         (value) => ({ kind: 'ok', value }),
