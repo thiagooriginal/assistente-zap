@@ -14,6 +14,7 @@ const db = require('../database/db');
 const { handleIncomingMessage } = require('./messageHandler');
 const { startReminderJob } = require('../services/reminderService');
 const agentChatService = require('../services/agentChatService');
+const { isIndividualChatJid } = require('./jidFilter');
 
 let currentSock = null;
 let lastKnownUserJid = null;
@@ -150,8 +151,12 @@ async function startWhatsAppBot() {
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     console.log(`[WhatsApp Event] messages.upsert: type=${type}, count=${messages?.length || 0}`);
 
-    for (const msg of messages) {
-      if (!msg.message || !msg.key?.remoteJid) continue;
+    for (const msg of Array.isArray(messages) ? messages : []) {
+      // Filtro de entrada: só conversas individuais (@s.whatsapp.net / @lid).
+      // Grupos, canais e broadcasts são descartados antes de gravar a mensagem,
+      // consultar leads ou chamar qualquer fluxo de atendimento.
+      if (!isIndividualChatJid(msg?.key?.remoteJid)) continue;
+      if (!msg.message) continue;
 
       const myCleanNumber = sock.user?.id ? sock.user.id.split('@')[0].split(':')[0].replace(/[^0-9]/g, '') : '';
       let senderClean = '';
