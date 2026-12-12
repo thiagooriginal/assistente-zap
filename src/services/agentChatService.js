@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const db = require('../database/db');
@@ -169,82 +171,76 @@ Suas características:
 };
 
 /**
- * Find active test lead by phone number or raw JID
+ * Chave canônica de telefone (só dígitos, com DDI).
+ * - 10/11 dígitos sem DDI recebem 55 (mesma regra do cadastro de leads em app.js).
+ * - Celular brasileiro: 55+DDD+9+8 dígitos e 55+DDD+8 dígitos são a mesma linha
+ *   (o WhatsApp ainda entrega JIDs antigos sem o nono dígito). Só vale quando os
+ *   8 dígitos finais começam com 6-9 (faixa de celular), para não juntar fixo e celular.
+ * - Fora disso, a comparação é exata. Retorna '' para valores que não são telefone.
  */
-function resolvePhone(candidate) {
-  if (!candidate) return '';
-  let clean = String(candidate).replace(/\D/g, '');
-  if (clean.length > 13) {
-    try {
-      const mappingFile = path.resolve(config.authDir, `lid-mapping-${clean}_reverse.json`);
-      if (fs.existsSync(mappingFile)) {
-        const raw = fs.readFileSync(mappingFile, 'utf8');
-        const p = JSON.parse(raw);
-        if (p) return String(p).replace(/\D/g, '');
-      }
-    } catch (e) {}
+function phoneKey(value) {
+  let d = String(value || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+  if (d.length === 10 || d.length === 11) d = `55${d}`;
+  if (d.length < 10 || d.length > 15) return '';
+  if (d.startsWith('55') && d.length === 13 && d[4] === '9' && /[6-9]/.test(d[5])) {
+    return d.slice(0, 4) + d.slice(5);
   }
-  return clean;
+  return d;
 }
 
-function findActiveLead(phoneNumber, rawJid = '') {
-  const clean = String(phoneNumber || '').replace(/\D/g, '');
-  const cleanJid = String(rawJid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-  
-  const phone1 = resolvePhone(clean);
-  const phone2 = resolvePhone(cleanJid);
-  const candidates = [clean, cleanJid, phone1, phone2].filter(Boolean);
+/**
+ * Vínculo LID -> telefone gravado pelo Baileys na pasta de autenticação
+ * (lid-mapping-<lid>_reverse.json). É a única fonte confiável para um @lid.
+ */
+function phoneKeyFromLid(lid) {
+  if (!/^\d+$/.test(lid) || !config.authDir) return '';
+  try {
+    const mappingFile = path.join(config.authDir, `lid-mapping-${lid}_reverse.json`);
+    if (!fs.existsSync(mappingFile)) return '';
+    return phoneKey(JSON.parse(fs.readFileSync(mappingFile, 'utf8')));
+  } catch (e) {
+    return '';
+  }
+}
 
-  if (candidates.length === 0) return null;
+/**
+ * Identidade do remetente, derivada do JID da conversa:
+ * - "<telefone>[:aparelho]@s.whatsapp.net" -> telefone do próprio JID;
+ * - "<lid>[:aparelho]@lid" -> telefone do vínculo confiável; sem vínculo, nenhuma identidade.
+ * Qualquer outro JID (grupo, canal, broadcast) não tem identidade.
+ * Quando há JID, phoneNumber é ignorado (no client.js ele é derivado do mesmo JID).
+ * Sem JID (chamada interna), aceita apenas um telefone explícito.
+ */
+function resolveSenderPhoneKey(phoneNumber, rawJid = '') {
+  const jid = String(rawJid || '').trim().toLowerCase();
+  if (!jid) return phoneKey(phoneNumber);
+  const at = jid.lastIndexOf('@');
+  if (at <= 0) return '';
+  const user = jid.slice(0, at).split(':')[0];
+  const server = jid.slice(at + 1);
+  if (!/^\d+$/.test(user)) return '';
+  if (server === 's.whatsapp.net') return phoneKey(user);
+  if (server === 'lid') return phoneKeyFromLid(user);
+  return '';
+}
+
+/**
+ * Lead do próprio remetente, ou null.
+ * Sem fallback para o lead mais recente, sem casamento por sufixo e sem atalho por
+ * telefone autorizado: um contato nunca recebe o lead (e o histórico) de outro.
+ */
+function findActiveLead(phoneNumber, rawJid = '') {
+  const key = resolveSenderPhoneKey(phoneNumber, rawJid);
+  if (!key) return null;
 
   try {
-    // 1. Direct match by exact phone, with 55, or last 8 digits
-    for (const c of candidates) {
-      if (c.length >= 8 && c.length <= 13) {
-        const suffix = c.slice(-8);
-        const lead = db.prepare(`
-          SELECT * FROM leads
-          WHERE phone = ? OR phone = ? OR phone LIKE ?
-          ORDER BY id DESC
-          LIMIT 1
-        `).get(c, `55${c}`, `%${suffix}`);
-        if (lead) return lead;
-      }
-    }
-
-    // 2. If it is an authorized phone/LID (e.g. Thiago's admin LID 179082956419107)
-    if (config.authorizedPhone) {
-      const list = config.authorizedPhone.split(',').map((s) => s.trim().replace(/\D/g, '')).filter(Boolean);
-      const isAuth = candidates.some((c) => list.includes(c));
-      if (isAuth) {
-        for (const authPhone of list) {
-          if (authPhone.length >= 10 && authPhone.length <= 13) {
-            const lead = db.prepare(`
-              SELECT * FROM leads
-              WHERE phone = ? OR phone = ? OR phone LIKE ?
-              ORDER BY id DESC
-              LIMIT 1
-            `).get(authPhone, `55${authPhone}`, `%${authPhone.slice(-8)}`);
-            if (lead) return lead;
-          }
-        }
-      }
-    }
-
-    // 3. Fallback: Most recent lead created in the last 24 hours
-    const recentLead = db.prepare(`
+    // O LIKE só pré-filtra; a decisão é a igualdade da chave canônica.
+    const rows = db.prepare(`
       SELECT * FROM leads
-      WHERE (status = 'SENT' OR status = 'ACTIVE')
-        AND created_at >= datetime('now', '-24 hours')
+      WHERE phone LIKE ?
       ORDER BY id DESC
-      LIMIT 1
-    `).get();
-
-    if (recentLead) {
-      return recentLead;
-    }
-
-    return null;
+    `).all(`%${key.slice(-8)}`);
+    return rows.find((lead) => phoneKey(lead.phone) === key) || null;
   } catch (err) {
     console.error('Erro ao buscar lead ativo:', err.message);
     return null;
@@ -269,16 +265,21 @@ function recordMessage(leadId, phone, agentKey, role, content) {
  * Get recent conversation history for lead
  */
 function getRecentHistory(phone, limit = 8) {
-  const clean = String(phone).replace(/\D/g, '');
-  const suffix = clean.length >= 8 ? clean.slice(-8) : clean;
+  const key = phoneKey(phone);
+  if (!key) return [];
 
   try {
+    // Mesmo critério de identidade do findActiveLead: o LIKE só pré-filtra,
+    // e só entram mensagens cuja chave canônica é a do próprio contato.
     return db.prepare(`
-      SELECT role, content FROM agent_messages
-      WHERE phone = ? OR phone LIKE ?
+      SELECT role, content, phone FROM agent_messages
+      WHERE phone LIKE ?
       ORDER BY id DESC
-      LIMIT ?
-    `).all(clean, `%${suffix}`, limit).reverse();
+    `).all(`%${key.slice(-8)}`)
+      .filter((row) => phoneKey(row.phone) === key)
+      .slice(0, limit)
+      .map(({ role, content }) => ({ role, content }))
+      .reverse();
   } catch (err) {
     console.error('Erro ao buscar histórico recente:', err.message);
     return [];
@@ -574,6 +575,8 @@ async function handleLeadMessage(sock, msg, senderCleanNumber) {
 
 module.exports = {
   findActiveLead,
+  phoneKey,
+  resolveSenderPhoneKey,
   recordMessage,
   getRecentHistory,
   generateAgentResponse,
