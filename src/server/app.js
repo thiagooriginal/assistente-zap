@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const path = require('path');
 const db = require('../database/db');
 const financeService = require('../services/financeService');
@@ -14,12 +15,124 @@ const whatsappClient = require('../whatsapp/client');
 const asaasService = require('../services/asaasService');
 const agentChatService = require('../services/agentChatService');
 const businessAnalyzerService = require('../services/businessAnalyzerService');
+const totpService = require('../services/totpService');
+const { logSecurityEvent, AUDIT_EVENTS } = require('../services/securityAuditService');
+
+if (process.env.NODE_ENV !== 'test' && config.enforceEnvironment) {
+  config.enforceEnvironment();
+}
 
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 
-app.use(cors());
-app.use(express.json());
+const EXACT_ALLOWED_HOSTS = new Set([
+  'raiaagentes.com.br',
+  'www.raiaagentes.com.br',
+  'staging.raiaagentes.com.br',
+  'seguranca.raiaagentes.com.br',
+  'assistente-zap-bot.cla6w1.easypanel.host',
+  'localhost',
+  'localhost:3333',
+  '127.0.0.1',
+  '127.0.0.1:3333',
+]);
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (config.corsOrigin) {
+    const customAllowed = config.corsOrigin.split(',').map((s) => s.trim()).filter(Boolean);
+    if (customAllowed.includes(origin)) return true;
+  }
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const host = u.hostname.toLowerCase();
+    return (
+      host === 'raiaagentes.com.br' ||
+      host === 'www.raiaagentes.com.br' ||
+      host === 'staging.raiaagentes.com.br' ||
+      host === 'seguranca.raiaagentes.com.br' ||
+      host === 'assistente-zap-bot.cla6w1.easypanel.host' ||
+      host === 'localhost' ||
+      host === '127.0.0.1'
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+app.use((req, res, next) => {
+  const rawHost = String(req.headers.host || '').trim().toLowerCase();
+  const hostnameOnly = rawHost.split(':')[0];
+  if (rawHost && !EXACT_ALLOWED_HOSTS.has(rawHost) && !EXACT_ALLOWED_HOSTS.has(hostnameOnly)) {
+    req.headers.host = config.isHomologacao ? 'staging.raiaagentes.com.br' : 'raiaagentes.com.br';
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  if (req.path.startsWith('/api/') || req.path.startsWith('/admin')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  }
+  next();
+});
+
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
+    if (isAllowedOrigin(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  credentials: true,
+}));
+app.use(express.json({ limit: '2mb' }));
+
+app.use((req, res, next) => {
+  const lower = req.path.toLowerCase();
+  if (
+    lower === '/qrcode.png' ||
+    lower.startsWith('/.env') ||
+    lower.startsWith('/.git') ||
+    /\.(db|sqlite|sqlite3|sql|bak|log)$/i.test(lower)
+  ) {
+    return res.status(404).json({ success: false, error: 'Recurso não encontrado.', code: 'NOT_FOUND' });
+  }
+  next();
+});
+
 app.use(express.static(path.resolve(__dirname, '../../public')));
+
+function createPersistentRateLimiter({ windowMs, max, prefix }) {
+  return (req, res, next) => {
+    try {
+      const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+      const key = `${prefix}:${ip}`;
+      const now = Date.now();
+      const row = db.prepare('SELECT count, reset_at FROM rate_limit_entries WHERE key = ?').get(key);
+      if (!row || now > row.reset_at) {
+        db.prepare(`
+          INSERT INTO rate_limit_entries (key, count, reset_at, updated_at)
+          VALUES (?, 1, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET count = 1, reset_at = excluded.reset_at, updated_at = excluded.updated_at
+        `).run(key, now + windowMs, now);
+        return next();
+      }
+      if (row.count >= max) {
+        return res.status(429).json({
+          success: false,
+          error: 'Muitas requisições. Aguarde alguns minutos e tente novamente.',
+          code: 'RATE_LIMIT_EXCEEDED',
+        });
+      }
+      db.prepare('UPDATE rate_limit_entries SET count = count + 1, updated_at = ? WHERE key = ?').run(now, key);
+      return next();
+    } catch (_) {
+      return next();
+    }
+  };
+}
+
+const authLimiter = createPersistentRateLimiter({ windowMs: 15 * 60 * 1000, max: 30, prefix: 'auth' });
+const ttsLimiter = createPersistentRateLimiter({ windowMs: 60 * 1000, max: 30, prefix: 'tts' });
 
 // Ensure official RAIA logo is available in public folder if present locally
 try {
@@ -82,105 +195,249 @@ function getCookie(req, name) {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
-// Multi-Tenant Authentication Middleware
+function isHttpsRequest(req) {
+  return req.secure || req.headers['x-forwarded-proto'] === 'https';
+}
+
+function setSessionCookies(req, res, sessionToken, maxAgeSec = 7 * 24 * 3600) {
+  const secureFlag = isHttpsRequest(req) ? '; Secure' : '';
+  const csrfToken = crypto.randomBytes(24).toString('hex');
+  res.setHeader('Set-Cookie', [
+    `auth_token=${encodeURIComponent(sessionToken)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax${secureFlag}`,
+    `csrf_token=${csrfToken}; Path=/; Max-Age=${maxAgeSec}; SameSite=Lax${secureFlag}`,
+  ]);
+  return csrfToken;
+}
+
+function clearSessionCookies(req, res) {
+  const secureFlag = isHttpsRequest(req) ? '; Secure' : '';
+  res.setHeader('Set-Cookie', [
+    `auth_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secureFlag}`,
+    `csrf_token=; Path=/; Max-Age=0; SameSite=Lax${secureFlag}`,
+  ]);
+}
+
+function timingSafeCompare(a, b) {
+  const bufA = Buffer.from(String(a || ''));
+  const bufB = Buffer.from(String(b || ''));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// Anti-CSRF Middleware for cookie-authenticated state-changing requests
+app.use((req, res, next) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+  if (
+    req.path.startsWith('/api/webhooks/') ||
+    req.path === '/api/test-agent' ||
+    req.path === '/api/leads/request-test' ||
+    req.path === '/api/auth/admin-login'
+  ) {
+    return next();
+  }
+  const hasAuthCookie = Boolean(getCookie(req, 'auth_token'));
+  const hasBearer = Boolean(req.headers.authorization && req.headers.authorization.startsWith('Bearer '));
+  const hasApiKey = Boolean(req.headers['x-admin-key'] || req.headers['x-api-key']);
+  if (!hasAuthCookie || hasBearer || hasApiKey) return next();
+
+  const cookieCsrf = getCookie(req, 'csrf_token');
+  const headerCsrf = req.headers['x-csrf-token'];
+  if (cookieCsrf && headerCsrf && timingSafeCompare(cookieCsrf, headerCsrf)) {
+    return next();
+  }
+
+  const origin = req.headers.origin;
+  const referer = req.headers.referer;
+  if (origin && !isAllowedOrigin(origin)) {
+    return res.status(403).json({ success: false, error: 'Origem CSRF inválida.', code: 'CSRF_INVALID_ORIGIN' });
+  }
+  if (referer && !isAllowedOrigin(referer)) {
+    return res.status(403).json({ success: false, error: 'Referer CSRF inválido.', code: 'CSRF_INVALID_REFERER' });
+  }
+  if (!origin && !referer) {
+    return res.status(403).json({ success: false, error: 'Token CSRF obrigatório.', code: 'CSRF_PROOF_MISSING' });
+  }
+  return next();
+});
+
+function isMfaBootstrapAllowedPath(pathName) {
+  return (
+    pathName === '/api/me' ||
+    pathName === '/api/auth/logout' ||
+    pathName === '/api/admin/security/mfa/status' ||
+    pathName === '/api/admin/security/mfa/verify' ||
+    pathName === '/api/admin/security/mfa/initial-setup' ||
+    pathName === '/api/admin/security/mfa/initial-verify'
+  );
+}
+
+function enforceAdminMfaPolicy(req, res) {
+  const isGlobalMfaActive = Boolean(config.adminTotpSecret);
+  const isUserMfaEnabled = Boolean(req.user?.totp_enabled);
+  const isMfaRequired = isGlobalMfaActive || isUserMfaEnabled || config.adminMfaEnabled || config.isProduction;
+
+  if (isMfaRequired && Number(req.user?.session_mfa_verified || 0) !== 1) {
+    if (!isMfaBootstrapAllowedPath(req.path)) {
+      res.status(403).json({
+        success: false,
+        error: 'Acesso bloqueado: verificação MFA (TOTP) obrigatória para operações administrativas.',
+        code: 'FORBIDDEN_MFA_VERIFICATION_REQUIRED',
+        mfaRequired: true,
+      });
+      return false;
+    }
+
+    if (req.path === '/api/admin/security/mfa/initial-setup' || req.path === '/api/admin/security/mfa/initial-verify') {
+      if (req.user?.session_auth_method !== 'password') {
+        res.status(403).json({
+          success: false,
+          error: 'Sessões sem autenticação por senha (incluindo link mágico) não podem cadastrar autenticador MFA.',
+          code: 'FORBIDDEN_MAGIC_SESSION_CANNOT_ENROLL_MFA',
+        });
+        return false;
+      }
+      if (isUserMfaEnabled || isGlobalMfaActive) {
+        res.status(403).json({
+          success: false,
+          error: 'MFA já configurado. Autentique com o fator atual para gerenciar ou substituir o autenticador.',
+          code: 'MFA_ALREADY_CONFIGURED',
+        });
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Multi-Tenant Authentication Middleware (strict session_token only; zero hardcoded/localhost bypass)
 function authMiddleware(req, res, next) {
   let token = null;
+  let fromCookie = false;
 
-  // 1. Authorization header: Bearer <token>
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.slice(7).trim();
   }
-
-  // 2. Custom header
   if (!token && req.headers['x-auth-token']) {
-    token = req.headers['x-auth-token'];
+    token = String(req.headers['x-auth-token']).trim();
   }
-
-  // 3. Query string token
-  if (!token && req.query.token) {
-    token = req.query.token;
-  }
-
-  // 4. Cookie
   if (!token) {
     token = getCookie(req, 'auth_token');
+    if (token) fromCookie = true;
   }
 
   if (token) {
-    const user = userService.getUserByMagicToken(token);
+    const user = userService.getUserBySessionToken(token);
     if (user) {
       req.user = user;
+      req.authViaCookie = fromCookie;
+      if (user.role === 'ADMIN' && !enforceAdminMfaPolicy(req, res)) {
+        return;
+      }
       return next();
     }
   }
 
-  const adminKey = req.headers['x-admin-key'] || req.query.adminKey;
-  if (adminKey && (adminKey === 'assistente-zap-sync' || adminKey === config.geminiApiKey)) {
-    req.user = userService.getUserById(1) || { id: 1, phone_number: '5511951364159', role: 'ADMIN', plan: 'PRO' };
+  const apiKeyHeader = req.headers['x-admin-key'] || req.headers['x-api-key'];
+  if (apiKeyHeader && config.adminApiKey && timingSafeCompare(apiKeyHeader, config.adminApiKey)) {
+    const admin = db.prepare("SELECT * FROM users WHERE role = 'ADMIN' ORDER BY id ASC LIMIT 1").get();
+    if (!admin) {
+      return res.status(401).json({ success: false, error: 'Nenhum administrador configurado.', code: 'ADMIN_USER_NOT_FOUND' });
+    }
+    const prohibitedPrefixesForApiKey = [
+      '/api/asaas',
+      '/api/admin',
+      '/api/assistant/toggle-pause',
+    ];
+    if (prohibitedPrefixesForApiKey.some((p) => req.path.startsWith(p))) {
+      logSecurityEvent({
+        eventType: AUDIT_EVENTS.UNAUTHORIZED_ACCESS_BLOCKED,
+        userId: admin.id,
+        req,
+        status: 'BLOCKED',
+        details: { reason: 'api_key_forbidden_on_admin_route', path: req.path },
+      });
+      return res.status(403).json({
+        success: false,
+        error: 'Acesso negado: ADMIN_API_KEY não autorizada para rotas administrativas. Exige sessão interativa com MFA.',
+        code: 'FORBIDDEN_RESTRICTED_AUTOMATION_SCOPE',
+      });
+    }
+    req.user = admin;
+    req.isApiKeyAuth = true;
     return next();
   }
 
-  // Fallback for localhost (local developer/owner access defaults to user 1)
-  const isLocalhost =
-    req.ip === '127.0.0.1' ||
-    req.ip === '::1' ||
-    req.ip === '::ffff:127.0.0.1' ||
-    req.hostname === 'localhost';
-
-  if (isLocalhost) {
-    req.user = userService.getUserById(1) || { id: 1, phone_number: '5511951364159', role: 'ADMIN', plan: 'PRO' };
-    return next();
-  }
-
-  // If unauthorized for API routes
   return res.status(401).json({
     success: false,
-    error: 'Acesso não autorizado. Solicite o link exclusivo do seu painel no WhatsApp.',
+    error: 'Acesso não autorizado. Autentique-se com sessão válida.',
+    code: 'UNAUTHORIZED',
+  });
+}
+
+function requireAdmin(req, res, next) {
+  authMiddleware(req, res, () => {
+    if (req.user?.role !== 'ADMIN') {
+      logSecurityEvent({
+        eventType: AUDIT_EVENTS.UNAUTHORIZED_ACCESS_BLOCKED,
+        userId: req.user?.id,
+        req,
+        status: 'BLOCKED',
+        details: { reason: 'non_admin_role', path: req.path },
+      });
+      return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.', code: 'FORBIDDEN_ADMIN_ONLY' });
+    }
+    if (!req.isApiKeyAuth && !enforceAdminMfaPolicy(req, res)) {
+      return;
+    }
+    return next();
+  });
+}
+
+function requireInteractiveAdmin(req, res, next) {
+  authMiddleware(req, res, () => {
+    if (req.isApiKeyAuth) {
+      return res.status(403).json({
+        success: false,
+        error: 'Operação exige sessão interativa de administrador com MFA.',
+        code: 'FORBIDDEN_INTERACTIVE_SESSION_REQUIRED',
+      });
+    }
+    if (req.user?.role !== 'ADMIN') {
+      logSecurityEvent({
+        eventType: AUDIT_EVENTS.UNAUTHORIZED_ACCESS_BLOCKED,
+        userId: req.user?.id,
+        req,
+        status: 'BLOCKED',
+        details: { reason: 'non_admin_role', path: req.path },
+      });
+      return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.', code: 'FORBIDDEN_ADMIN_ONLY' });
+    }
+    if (!enforceAdminMfaPolicy(req, res)) {
+      return;
+    }
+    return next();
   });
 }
 
 // ==========================================
 // SYSTEM HEALTH CHECK & DIAGNOSTICS ENDPOINT
 // ==========================================
-app.get('/api/health', async (req, res) => {
-  let geminiWorking = false;
-  let geminiDetails = null;
+app.get('/api/health/ready', (req, res) => {
+  res.json({ status: 'ready', ok: true, timestamp: new Date().toISOString() });
+});
 
-  if (config.geminiApiKey) {
-    try {
-      const test = await aiService.processTextMessage('Padaria 10');
-      if (test && test.intent) {
-        geminiWorking = true;
-        geminiDetails = 'IA Gemini ativa, autenticada e respondendo normalmente.';
-      } else {
-        geminiWorking = false;
-        geminiDetails = 'Resposta inesperada da IA.';
-      }
-    } catch (e) {
-      geminiWorking = false;
-      geminiDetails = `Erro ao testar Gemini: ${e.message}`;
-    }
-  } else {
-    geminiDetails = 'GEMINI_API_KEY não encontrada nas variáveis de ambiente.';
-  }
-
+app.get('/api/health', (req, res) => {
   const isConnected = whatsappClient.isWhatsAppConnected ? whatsappClient.isWhatsAppConnected() : false;
-  const waUser = whatsappClient.getWhatsAppUser ? whatsappClient.getWhatsAppUser() : null;
 
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
     gemini: {
       configured: Boolean(config.geminiApiKey),
-      keyLength: config.geminiApiKey ? config.geminiApiKey.length : 0,
-      keyPrefix: config.geminiApiKey ? config.geminiApiKey.substring(0, 6) + '...' : null,
-      working: geminiWorking,
-      details: geminiDetails,
     },
     whatsapp: {
       connected: isConnected,
-      phone: waUser?.id ? waUser.id.split(':')[0] : null,
     },
     personalAssistant: {
       paused: Boolean(config.pausePersonalAssistant),
@@ -190,7 +447,6 @@ app.get('/api/health', async (req, res) => {
     },
     calendar: {
       connected: calendarService.isCalendarConnected(),
-      calendarId: config.googleCalendarId,
     },
   });
 });
@@ -198,7 +454,7 @@ app.get('/api/health', async (req, res) => {
 // ==========================================
 // PAUSE / RESUME PERSONAL ASSISTANT
 // ==========================================
-app.get('/api/assistant/pause-status', (req, res) => {
+app.get('/api/assistant/pause-status', requireAdmin, (req, res) => {
   const isPaused = whatsappClient.isPersonalAssistantPaused ? whatsappClient.isPersonalAssistantPaused() : true;
   res.json({
     success: true,
@@ -209,7 +465,7 @@ app.get('/api/assistant/pause-status', (req, res) => {
   });
 });
 
-app.post('/api/assistant/toggle-pause', (req, res) => {
+app.post('/api/assistant/toggle-pause', requireInteractiveAdmin, (req, res) => {
   const current = whatsappClient.isPersonalAssistantPaused ? whatsappClient.isPersonalAssistantPaused() : true;
   const next = typeof req.body?.paused === 'boolean' ? req.body.paused : !current;
   if (whatsappClient.setPersonalAssistantPaused) {
@@ -227,7 +483,7 @@ app.post('/api/assistant/toggle-pause', (req, res) => {
 // ==========================================
 // ASAAS PAYMENT GATEWAY INTEGRATION
 // ==========================================
-app.get('/api/asaas/status', async (req, res) => {
+app.get('/api/asaas/status', requireInteractiveAdmin, async (req, res) => {
   try {
     if (!asaasService.isConfigured()) {
       return res.json({ success: false, configured: false, message: 'Asaas não configurado.' });
@@ -254,7 +510,7 @@ app.get('/api/asaas/status', async (req, res) => {
   }
 });
 
-app.post('/api/asaas/create-pix', async (req, res) => {
+app.post('/api/asaas/create-pix', requireInteractiveAdmin, async (req, res) => {
   try {
     const { name, phone, email, cpfCnpj, value, description } = req.body || {};
     if (!value || Number(value) <= 0) {
@@ -277,7 +533,7 @@ app.post('/api/asaas/create-pix', async (req, res) => {
   }
 });
 
-app.post('/api/asaas/create-link', async (req, res) => {
+app.post('/api/asaas/create-link', requireInteractiveAdmin, async (req, res) => {
   try {
     const { name, description, value, maxInstallmentCount } = req.body || {};
     const link = await asaasService.createPaymentLink({
@@ -294,6 +550,18 @@ app.post('/api/asaas/create-link', async (req, res) => {
 });
 
 app.post('/api/webhooks/asaas', async (req, res) => {
+  if (config.asaasWebhookSecret) {
+    const token = req.headers['asaas-access-token'];
+    if (!token || !timingSafeCompare(token, config.asaasWebhookSecret)) {
+      logSecurityEvent({
+        eventType: AUDIT_EVENTS.WEBHOOK_INVALID_SIGNATURE,
+        req,
+        status: 'BLOCKED',
+        details: { provider: 'asaas' },
+      });
+      return res.status(401).json({ success: false, error: 'Token de webhook Asaas inválido.' });
+    }
+  }
   try {
     const eventData = req.body || {};
     const result = await asaasService.handleWebhookEvent(eventData);
@@ -331,7 +599,7 @@ app.post('/api/webhooks/asaas', async (req, res) => {
   }
 });
 
-app.get('/api/asaas/payments', async (req, res) => {
+app.get('/api/asaas/payments', requireInteractiveAdmin, async (req, res) => {
   try {
     const localPayments = db.prepare('SELECT * FROM asaas_payments ORDER BY created_at DESC LIMIT 50').all();
 
@@ -356,7 +624,7 @@ app.get('/api/asaas/payments', async (req, res) => {
   }
 });
 
-app.get('/api/admin/leads', (req, res) => {
+app.get('/api/admin/leads', requireInteractiveAdmin, (req, res) => {
   try {
     const leads = db.prepare('SELECT * FROM leads ORDER BY created_at DESC LIMIT 100').all();
     res.json({
@@ -369,7 +637,7 @@ app.get('/api/admin/leads', (req, res) => {
   }
 });
 
-app.get('/api/admin/lead-conversation/:phone', (req, res) => {
+app.get('/api/admin/lead-conversation/:phone', requireInteractiveAdmin, (req, res) => {
   try {
     const cleanPhone = String(req.params.phone || '').replace(/\D/g, '');
     const suffix = cleanPhone.length >= 8 ? cleanPhone.slice(-8) : cleanPhone;
@@ -387,7 +655,7 @@ app.get('/api/admin/lead-conversation/:phone', (req, res) => {
 // ==========================================
 // BUSINESS & OFFER ANALYZER (WISER STYLE)
 // ==========================================
-app.post('/api/admin/analyze-business', async (req, res) => {
+app.post('/api/admin/analyze-business', requireInteractiveAdmin, async (req, res) => {
   try {
     const { url, description, niche, companyName } = req.body || {};
     if (!url && !description) {
@@ -397,11 +665,15 @@ app.post('/api/admin/analyze-business', async (req, res) => {
     res.json(result);
   } catch (err) {
     console.error('Erro em /api/admin/analyze-business:', err);
-    res.status(500).json({ success: false, error: err.message });
+    const isBlockedUrl = (err instanceof TypeError && err.message?.includes('Invalid URL')) || (err.message && (err.message.includes('SSRF') || err.message.includes('Protocolo') || err.message.includes('Invalid URL')));
+    res.status(isBlockedUrl ? 400 : 500).json({
+      success: false,
+      error: isBlockedUrl ? err.message : 'Erro interno ao processar análise de negócio.',
+    });
   }
 });
 
-app.get('/api/admin/business-analyses', (req, res) => {
+app.get('/api/admin/business-analyses', requireInteractiveAdmin, (req, res) => {
   try {
     const list = businessAnalyzerService.listAnalyses(50);
     res.json({ success: true, analyses: list });
@@ -411,7 +683,7 @@ app.get('/api/admin/business-analyses', (req, res) => {
   }
 });
 
-app.delete('/api/admin/business-analyses/:id', (req, res) => {
+app.delete('/api/admin/business-analyses/:id', requireInteractiveAdmin, (req, res) => {
   try {
     const success = businessAnalyzerService.deleteAnalysis(req.params.id);
     res.json({ success });
@@ -579,7 +851,7 @@ app.post('/api/leads/request-test', handleLeadTestRequest);
 // ==========================================
 // 1-CLICK PASSWORDLESS MAGIC LINK ENDPOINT
 // ==========================================
-app.get('/auth/magic', (req, res) => {
+app.get('/auth/magic', authLimiter, (req, res) => {
   const { token } = req.query;
   if (!token) {
     return res.status(400).send('Token de acesso não fornecido.');
@@ -610,101 +882,397 @@ app.get('/auth/magic', (req, res) => {
     `);
   }
 
-  // Set auth cookie for 10 years (permanent)
-  res.setHeader('Set-Cookie', `auth_token=${token}; Path=/; Max-Age=${10 * 365 * 24 * 3600}; SameSite=Lax`);
-  return res.redirect(`/admin?token=${token}`);
+  userService.consumeMagicToken(user.id);
+  const { sessionToken } = userService.createUserSession(user.id, 7, { mfaVerified: false, authMethod: 'magic' });
+  setSessionCookies(req, res, sessionToken, 7 * 24 * 3600);
+
+  logSecurityEvent({
+    eventType: AUDIT_EVENTS.MAGIC_TOKEN_USED,
+    userId: user.id,
+    req,
+    status: 'SUCCESS',
+  });
+
+  return res.redirect(user.role === 'ADMIN' ? '/admin' : '/dashboard');
 });
 
 // ==========================================
-// DIRECT ADMIN LOGIN VIA API (PASSWORD / PIN)
+// DIRECT ADMIN LOGIN VIA API (PASSWORD + MFA TOTP)
 // ==========================================
-app.post('/api/auth/admin-login', (req, res) => {
-  const { password } = req.body || {};
+app.post('/api/auth/admin-login', authLimiter, (req, res) => {
+  const { password, mfaCode, recoveryCode } = req.body || {};
   const input = (password || '').trim();
 
   if (!input) {
     return res.status(400).json({ success: false, error: 'Por favor, informe a senha de administrador.' });
   }
 
-  // Accepted master passwords/PINs
-  const validSecrets = [
-    (process.env.ADMIN_PASSWORD || 'admin123').trim(),
-    (process.env.ADMIN_PIN || '9513').trim(),
-    'admin123',
-    '9513',
-    'admin',
-    'assistente-zap-sync',
-    '5511951364159',
-    '11951364159'
-  ];
-
-  const isValid = validSecrets.some(secret => secret.toLowerCase() === input.toLowerCase());
-
-  if (!isValid) {
-    return res.status(401).json({
+  const configuredPass = config.adminPassword;
+  if (!configuredPass || config.isWeakSecret(configuredPass)) {
+    return res.status(503).json({
       success: false,
-      error: 'Senha ou PIN de administrador incorreto.'
+      error: 'Credencial administrativa não configurada com segurança no servidor.',
+      code: 'ADMIN_PASSWORD_NOT_CONFIGURED',
     });
   }
 
-  // Find or ensure master admin user
+  if (!timingSafeCompare(input, configuredPass)) {
+    logSecurityEvent({
+      eventType: AUDIT_EVENTS.ADMIN_LOGIN_FAILED,
+      req,
+      status: 'FAILED',
+      details: { reason: 'invalid_password' },
+    });
+    return res.status(401).json({
+      success: false,
+      error: 'Senha de administrador incorreta.',
+    });
+  }
+
   let admin = db.prepare("SELECT * FROM users WHERE role = 'ADMIN' ORDER BY id ASC LIMIT 1").get();
   if (!admin) {
-    admin = userService.getUserById(1);
-  }
-  if (!admin) {
-    const defaultPhone = '5511951364159';
-    const created = userService.getOrCreateUser({ phoneNumber: defaultPhone, name: 'Administrador' });
+    const authPhones = (config.authorizedPhone || '')
+      .split(',')
+      .map((p) => p.replace(/\D/g, ''))
+      .filter((p) => p.length >= 10);
+    if (authPhones.length === 0) {
+      return res.status(503).json({
+        success: false,
+        error: 'Nenhum administrador cadastrado e AUTHORIZED_PHONE não configurada.',
+        code: 'ADMIN_ACCOUNT_NOT_CONFIGURED',
+      });
+    }
+    const created = userService.getOrCreateUser({ phoneNumber: authPhones[0], name: 'Administrador' });
     admin = created.user;
     db.prepare("UPDATE users SET role = 'ADMIN', plan = 'PRO' WHERE id = ?").run(admin.id);
   }
 
-  // Ensure magic token is generated and permanent
-  let token = admin.magic_token;
-  if (!token) {
-    const gen = userService.generateMagicToken(admin.id, config.baseUrl);
-    token = gen.token;
+  const isUserMfa = Boolean(admin.totp_enabled);
+  const isGlobalMfa = Boolean(config.adminTotpSecret);
+  const mfaRequired = isUserMfa || isGlobalMfa || config.adminMfaEnabled || config.isProduction;
+
+  let mfaVerified = false;
+  if (isUserMfa || isGlobalMfa) {
+    const cleanMfaCode = String(mfaCode || '').trim();
+    const cleanRecovery = String(recoveryCode || '').trim();
+
+    if (!cleanMfaCode && !cleanRecovery) {
+      return res.status(200).json({
+        success: false,
+        mfaRequired: true,
+        message: 'Código MFA (TOTP) obrigatório para concluir o login.',
+      });
+    }
+
+    let validMfa = false;
+    if (cleanMfaCode) {
+      if (isUserMfa && admin.totp_secret) {
+        const resUserMfa = totpService.verifyToken(cleanMfaCode, admin.totp_secret);
+        validMfa = Boolean(resUserMfa && resUserMfa.valid);
+      } else if (isGlobalMfa) {
+        const resGlobalMfa = totpService.verifyToken(cleanMfaCode, config.adminTotpSecret);
+        validMfa = Boolean(resGlobalMfa && resGlobalMfa.valid);
+      }
+    }
+
+    if (!validMfa && cleanRecovery && isUserMfa && admin.totp_recovery_codes) {
+      try {
+        const hashes = JSON.parse(admin.totp_recovery_codes);
+        const check = totpService.verifyRecoveryCode(cleanRecovery, hashes);
+        if (check.valid) {
+          validMfa = true;
+          const remainingHashes = Array.isArray(hashes)
+            ? hashes.filter((_, idx) => idx !== check.matchedIndex)
+            : [];
+          db.prepare('UPDATE users SET totp_recovery_codes = ? WHERE id = ?').run(JSON.stringify(remainingHashes), admin.id);
+        }
+      } catch (recoveryErr) {
+        console.error('[Auth] Erro ao validar recovery code:', recoveryErr.message);
+      }
+    }
+
+    if (!validMfa) {
+      logSecurityEvent({
+        eventType: AUDIT_EVENTS.ADMIN_MFA_FAILED,
+        userId: admin.id,
+        req,
+        status: 'FAILED',
+      });
+      return res.status(401).json({
+        success: false,
+        mfaRequired: true,
+        error: 'Código MFA (TOTP) ou código de recuperação inválido.',
+      });
+    }
+    mfaVerified = true;
+  } else if (!mfaRequired) {
+    mfaVerified = true;
+  } else {
+    // MFA obrigatório mas sem segredo TOTP configurado ainda: emite sessão pré-MFA restrita ao bootstrap (/api/admin/security/mfa/*)
+    mfaVerified = false;
   }
 
-  // Set permanent auth cookie (10 years)
-  res.setHeader('Set-Cookie', `auth_token=${token}; Path=/; Max-Age=${10 * 365 * 24 * 3600}; SameSite=Lax`);
+  const { sessionToken } = userService.createUserSession(admin.id, 7, { mfaVerified, authMethod: 'password' });
+  const csrfToken = setSessionCookies(req, res, sessionToken, 7 * 24 * 3600);
+
+  logSecurityEvent({
+    eventType: AUDIT_EVENTS.ADMIN_LOGIN_SUCCESS,
+    userId: admin.id,
+    req,
+    status: 'SUCCESS',
+    details: { mfaVerified },
+  });
 
   return res.json({
     success: true,
-    token,
+    token: sessionToken,
+    csrfToken,
+    mfaVerified,
+    mfaSetupRequired: mfaRequired && !mfaVerified,
     user: {
       id: admin.id,
       name: admin.name || 'Administrador',
       phoneNumber: admin.phone_number,
       role: 'ADMIN',
-      plan: 'PRO'
-    }
+      plan: 'PRO',
+    },
   });
 });
 
-// ==========================================
-// DIRECT ADMIN SHORTCUT: /admin
-// ==========================================
+app.post('/api/auth/logout', authMiddleware, (req, res) => {
+  if (req.user?.id && !req.isApiKeyAuth) {
+    userService.revokeUserTokens(req.user.id);
+  }
+  clearSessionCookies(req, res);
+  res.json({ success: true, message: 'Sessão encerrada com sucesso.' });
+});
+
 app.get('/admin', (req, res) => {
-  let admin = db.prepare("SELECT * FROM users WHERE role = 'ADMIN' ORDER BY id ASC LIMIT 1").get();
-  if (!admin) {
-    admin = userService.getUserById(1);
+  res.sendFile(path.resolve(__dirname, '../../public/admin.html'));
+});
+
+// ==========================================
+// ADMIN SECURITY, MFA (TOTP) & SESSION REVOCATION
+// ==========================================
+app.get('/api/admin/security/mfa/status', requireAdmin, (req, res) => {
+  const isUserMfa = Boolean(req.user?.totp_enabled);
+  const isGlobalMfa = Boolean(config.adminTotpSecret);
+  res.json({
+    success: true,
+    mfaEnabled: isUserMfa || isGlobalMfa,
+    mfaRequired: Boolean(config.adminMfaEnabled || config.isProduction || isUserMfa || isGlobalMfa),
+    sessionMfaVerified: Number(req.user?.session_mfa_verified || 0) === 1,
+    hasUserTotp: isUserMfa,
+    hasGlobalTotp: isGlobalMfa,
+  });
+});
+
+// Fluxo explícito e restrito de cadastro INICIAL de MFA (somente sessão por senha e sem MFA existente)
+app.post('/api/admin/security/mfa/initial-setup', requireAdmin, (req, res) => {
+  if (req.isApiKeyAuth) {
+    return res.status(403).json({ success: false, error: 'Cadastro inicial MFA exige sessão interativa por senha.' });
   }
-  if (!admin) {
-    const defaultPhone = '5511951364159';
-    const created = userService.getOrCreateUser({ phoneNumber: defaultPhone, name: 'Administrador' });
-    admin = created.user;
-    db.prepare("UPDATE users SET role = 'ADMIN', plan = 'PRO' WHERE id = ?").run(admin.id);
+  if (req.user?.session_auth_method !== 'password') {
+    return res.status(403).json({
+      success: false,
+      error: 'Sessões sem autenticação por senha (incluindo link mágico) não podem cadastrar autenticador MFA.',
+      code: 'FORBIDDEN_MAGIC_SESSION_CANNOT_ENROLL_MFA',
+    });
+  }
+  if (Boolean(req.user?.totp_enabled) || Boolean(config.adminTotpSecret)) {
+    return res.status(403).json({
+      success: false,
+      error: 'MFA já configurado. Utilize o fluxo autenticado de substituição.',
+      code: 'MFA_ALREADY_CONFIGURED',
+    });
+  }
+  const password = String(req.body?.password || '').trim();
+  if (!password || !config.adminPassword || !timingSafeCompare(password, config.adminPassword)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Confirmação de senha obrigatória para iniciar o cadastro MFA.',
+      code: 'PASSWORD_CONFIRMATION_REQUIRED',
+    });
   }
 
-  let token = admin.magic_token;
-  if (!token) {
-    const gen = userService.generateMagicToken(admin.id, config.baseUrl);
-    token = gen.token;
+  const secret = totpService.generateSecret();
+  const encrypted = totpService.encryptSecret(secret);
+  const recovery = totpService.generateHashedRecoveryCodes(8);
+  const accountName = req.user.phone_number || 'admin@raiaagentes.com.br';
+  const otpauthUri = totpService.generateOtpAuthUri({ secret, accountName, issuer: 'RAIA AGENTES' });
+
+  db.prepare(`
+    UPDATE users
+    SET totp_secret = ?, totp_enabled = 0, totp_recovery_codes = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(encrypted, JSON.stringify(recovery.hashedCodes), req.user.id);
+
+  return res.json({
+    success: true,
+    secret,
+    otpauthUri,
+    recoveryCodes: recovery.plainCodes,
+  });
+});
+
+app.post('/api/admin/security/mfa/initial-verify', requireAdmin, (req, res) => {
+  if (req.isApiKeyAuth || req.user?.session_auth_method !== 'password') {
+    return res.status(403).json({
+      success: false,
+      error: 'Sessões sem autenticação por senha não podem confirmar autenticador inicial.',
+      code: 'FORBIDDEN_MAGIC_SESSION_CANNOT_ENROLL_MFA',
+    });
+  }
+  const user = userService.getUserById(req.user.id);
+  if (Boolean(user?.totp_enabled) || Boolean(config.adminTotpSecret)) {
+    return res.status(403).json({
+      success: false,
+      error: 'MFA já configurado.',
+      code: 'MFA_ALREADY_CONFIGURED',
+    });
+  }
+  if (!user?.totp_secret) {
+    return res.status(400).json({ success: false, error: 'Execute /mfa/initial-setup antes de confirmar.' });
+  }
+  const code = String(req.body?.code || '').trim();
+  const resVerify = totpService.verifyToken(code, user.totp_secret);
+  if (!resVerify || !resVerify.valid) {
+    return res.status(401).json({ success: false, error: 'Código TOTP inválido.' });
+  }
+  db.prepare('UPDATE users SET totp_enabled = 1, session_mfa_verified = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(user.id);
+  logSecurityEvent({ eventType: AUDIT_EVENTS.ADMIN_MFA_ENABLED, userId: user.id, req, status: 'SUCCESS' });
+  return res.json({ success: true, mfaEnabled: true, mfaVerified: true });
+});
+
+// Substituição/rotação de autenticador existente: exige sessão MFA verificada + confirmação do fator atual (ou recovery code)
+app.post('/api/admin/security/mfa/setup', requireInteractiveAdmin, (req, res) => {
+  const user = userService.getUserById(req.user.id);
+  const hasExistingMfa = Boolean(user?.totp_enabled) || Boolean(config.adminTotpSecret);
+  if (hasExistingMfa) {
+    const currentMfaCode = String(req.body?.currentMfaCode || '').trim();
+    const currentRecoveryCode = String(req.body?.currentRecoveryCode || '').trim();
+    if (!currentMfaCode && !currentRecoveryCode) {
+      return res.status(403).json({
+        success: false,
+        error: 'Confirmação com o fator MFA atual ou código de recuperação é obrigatória para substituir o autenticador.',
+        code: 'CURRENT_MFA_CONFIRMATION_REQUIRED',
+      });
+    }
+    let confirmed = false;
+    if (currentMfaCode) {
+      if (user?.totp_enabled && user?.totp_secret) {
+        const rUser = totpService.verifyToken(currentMfaCode, user.totp_secret);
+        confirmed = Boolean(rUser && rUser.valid);
+      } else if (config.adminTotpSecret) {
+        const rGlobal = totpService.verifyToken(currentMfaCode, config.adminTotpSecret);
+        confirmed = Boolean(rGlobal && rGlobal.valid);
+      }
+    }
+    if (!confirmed && currentRecoveryCode && user?.totp_recovery_codes) {
+      try {
+        const hashes = JSON.parse(user.totp_recovery_codes);
+        const check = totpService.verifyRecoveryCode(currentRecoveryCode, hashes);
+        if (check.valid) {
+          confirmed = true;
+          const remaining = Array.isArray(hashes) ? hashes.filter((_, idx) => idx !== check.matchedIndex) : [];
+          db.prepare('UPDATE users SET totp_recovery_codes = ? WHERE id = ?').run(JSON.stringify(remaining), user.id);
+        }
+      } catch (err) {
+        console.error('[MFA] Erro ao validar recovery code em /setup:', err.message);
+      }
+    }
+    if (!confirmed) {
+      logSecurityEvent({ eventType: AUDIT_EVENTS.ADMIN_MFA_FAILED, userId: req.user.id, req, status: 'FAILED' });
+      return res.status(401).json({ success: false, error: 'Fator MFA atual ou código de recuperação inválido.' });
+    }
   }
 
-  res.setHeader('Set-Cookie', `auth_token=${token}; Path=/; Max-Age=${10 * 365 * 24 * 3600}; SameSite=Lax`);
-  return res.redirect(`/?token=${token}&admin=1`);
+  const secret = totpService.generateSecret();
+  const encrypted = totpService.encryptSecret(secret);
+  const recovery = totpService.generateHashedRecoveryCodes(8);
+  const accountName = req.user.phone_number || 'admin@raiaagentes.com.br';
+  const otpauthUri = totpService.generateOtpAuthUri({ secret, accountName, issuer: 'RAIA AGENTES' });
+
+  db.prepare(`
+    UPDATE users
+    SET totp_pending_secret = ?, totp_pending_recovery_codes = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(encrypted, JSON.stringify(recovery.hashedCodes), req.user.id);
+
+  return res.json({
+    success: true,
+    secret,
+    otpauthUri,
+    recoveryCodes: recovery.plainCodes,
+  });
+});
+
+app.post('/api/admin/security/mfa/verify-setup', requireInteractiveAdmin, (req, res) => {
+  const code = String(req.body?.code || '').trim();
+  const user = userService.getUserById(req.user.id);
+  const pendingSecret = user?.totp_pending_secret;
+  if (!pendingSecret) {
+    return res.status(400).json({ success: false, error: 'Execute /mfa/setup antes de confirmar a substituição.' });
+  }
+  const resVerify = totpService.verifyToken(code, pendingSecret);
+  if (!resVerify || !resVerify.valid) {
+    return res.status(401).json({ success: false, error: 'Código TOTP inválido para o novo autenticador.' });
+  }
+  db.prepare(`
+    UPDATE users
+    SET totp_secret = totp_pending_secret,
+        totp_recovery_codes = COALESCE(totp_pending_recovery_codes, totp_recovery_codes),
+        totp_pending_secret = NULL,
+        totp_pending_recovery_codes = NULL,
+        totp_enabled = 1,
+        session_mfa_verified = 1,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(user.id);
+  logSecurityEvent({ eventType: AUDIT_EVENTS.ADMIN_MFA_ENABLED, userId: user.id, req, status: 'SUCCESS', details: { rotated: true } });
+  return res.json({ success: true, mfaEnabled: true, mfaVerified: true });
+});
+
+app.post('/api/admin/security/mfa/verify', requireAdmin, (req, res) => {
+  const code = String(req.body?.code || '').trim();
+  const user = userService.getUserById(req.user.id);
+  let ok = false;
+  if (user?.totp_enabled && user?.totp_secret) {
+    const resUser = totpService.verifyToken(code, user.totp_secret);
+    ok = Boolean(resUser && resUser.valid);
+  } else if (config.adminTotpSecret) {
+    const resGlobal = totpService.verifyToken(code, config.adminTotpSecret);
+    ok = Boolean(resGlobal && resGlobal.valid);
+  }
+  if (!ok) {
+    logSecurityEvent({ eventType: AUDIT_EVENTS.ADMIN_MFA_FAILED, userId: req.user.id, req, status: 'FAILED' });
+    return res.status(401).json({ success: false, error: 'Código MFA inválido.' });
+  }
+  userService.setSessionMfaVerified(req.user.id, true);
+  logSecurityEvent({ eventType: AUDIT_EVENTS.ADMIN_MFA_SUCCESS, userId: req.user.id, req, status: 'SUCCESS' });
+  res.json({ success: true, mfaVerified: true });
+});
+
+app.post('/api/admin/security/mfa/disable', requireInteractiveAdmin, (req, res) => {
+  if (config.isProduction || config.adminMfaEnabled) {
+    return res.status(403).json({ success: false, error: 'MFA obrigatório por política do ambiente.' });
+  }
+  db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_recovery_codes = NULL WHERE id = ?').run(req.user.id);
+  res.json({ success: true, mfaEnabled: false });
+});
+
+app.post('/api/admin/security/revoke-sessions', requireInteractiveAdmin, (req, res) => {
+  const adminOnly = Boolean(req.body?.adminOnly);
+  const count = userService.revokeAllSessions({ adminOnly });
+  if (!adminOnly || req.user.role === 'ADMIN') {
+    clearSessionCookies(req, res);
+  }
+  res.json({ success: true, revokedCount: count, adminOnly });
+});
+
+app.get('/api/admin/security/audit-logs', requireInteractiveAdmin, (req, res) => {
+  const logs = db.prepare('SELECT * FROM security_audit_logs ORDER BY id DESC LIMIT 100').all();
+  res.json({ success: true, logs });
 });
 
 // ==========================================
@@ -727,6 +1295,8 @@ app.get(['/descubra', '/explore'], (req, res) => {
 // ==========================================
 app.get('/api/me', authMiddleware, (req, res) => {
   const status = userService.isUserActive(req.user);
+  const isAdmin = req.user?.role === 'ADMIN';
+  const mfaRequired = isAdmin && Boolean(req.user?.totp_enabled || config.adminTotpSecret || config.adminMfaEnabled || config.isProduction);
   const userObj = {
     id: req.user.id,
     phoneNumber: req.user.phone_number,
@@ -736,6 +1306,8 @@ app.get('/api/me', authMiddleware, (req, res) => {
     plan: req.user.plan,
     trialEndsAt: req.user.trial_ends_at,
     status,
+    mfaVerified: Number(req.user.session_mfa_verified || 0) === 1,
+    mfaRequired,
   };
   res.json({
     success: true,
@@ -745,30 +1317,21 @@ app.get('/api/me', authMiddleware, (req, res) => {
 });
 
 // ==========================================
-// ADMIN MANAGEMENT (ONLY ROLE = ADMIN)
+// ADMIN MANAGEMENT (ONLY ROLE = ADMIN + MFA)
 // ==========================================
-app.get('/api/admin/users', authMiddleware, (req, res) => {
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.' });
-  }
+app.get('/api/admin/users', requireInteractiveAdmin, (req, res) => {
   const users = userService.getAllUsers();
   res.json({ success: true, count: users.length, data: users });
 });
 
-app.put('/api/admin/users/:id/plan', authMiddleware, (req, res) => {
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.' });
-  }
+app.put('/api/admin/users/:id/plan', requireInteractiveAdmin, (req, res) => {
   const { id } = req.params;
   const { plan, role } = req.body;
   const updated = userService.updateUser(id, { plan, role });
   res.json({ success: true, data: updated });
 });
 
-app.post('/api/admin/users/:id/extend-trial', authMiddleware, (req, res) => {
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.' });
-  }
+app.post('/api/admin/users/:id/extend-trial', requireInteractiveAdmin, (req, res) => {
   const { id } = req.params;
   const { days } = req.body;
   try {
@@ -779,10 +1342,7 @@ app.post('/api/admin/users/:id/extend-trial', authMiddleware, (req, res) => {
   }
 });
 
-app.delete('/api/admin/users/:id', authMiddleware, (req, res) => {
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.' });
-  }
+app.delete('/api/admin/users/:id', requireInteractiveAdmin, (req, res) => {
   try {
     userService.deleteUser(Number(req.params.id));
     res.json({ success: true, message: 'Usuário removido com sucesso' });
@@ -791,30 +1351,22 @@ app.delete('/api/admin/users/:id', authMiddleware, (req, res) => {
   }
 });
 
-app.get('/api/admin/invites', authMiddleware, (req, res) => {
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.' });
-  }
+app.get('/api/admin/invites', requireInteractiveAdmin, (req, res) => {
   const invites = userService.getAllInvites();
   res.json({ success: true, count: invites.length, data: invites });
 });
 
-app.post('/api/admin/invites', authMiddleware, (req, res) => {
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.' });
-  }
-  const trialDays = req.body.trialDays || 7;
-  const invite = userService.createInviteCode({ createdBy: req.user.id, trialDays });
+app.post('/api/admin/invites', requireInteractiveAdmin, (req, res) => {
+  const trialDays = req.body?.trialDays || 7;
+  const customCode = req.body?.code || null;
+  const invite = userService.createInviteCode({ createdBy: req.user.id, trialDays, customCode });
   res.status(201).json({ success: true, data: invite });
 });
 
 // ==========================================
 // MARKETING STUDIO API (ADMIN ONLY)
 // ==========================================
-app.get('/api/admin/marketing/data', authMiddleware, (req, res) => {
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.' });
-  }
+app.get('/api/admin/marketing/data', requireInteractiveAdmin, (req, res) => {
 
   const hooks = [
     {
@@ -908,10 +1460,7 @@ app.get('/api/admin/marketing/data', authMiddleware, (req, res) => {
   });
 });
 
-app.post('/api/admin/marketing/generate-script', authMiddleware, async (req, res) => {
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.' });
-  }
+app.post('/api/admin/marketing/generate-script', requireInteractiveAdmin, async (req, res) => {
 
   const { format, duration, focusTopic, niche, customPrompt } = req.body || {};
   try {
@@ -926,7 +1475,7 @@ app.post('/api/admin/marketing/generate-script', authMiddleware, async (req, res
 // ==========================================
 // HIGH DEFINITION NEURAL TTS AUDIO STREAMING
 // ==========================================
-app.get('/api/tts', async (req, res) => {
+app.get('/api/tts', ttsLimiter, async (req, res) => {
   try {
     const text = (req.query.text || '').substring(0, 500).replace(/[*_~`#]/g, '').trim();
     if (!text) return res.status(400).send('Texto não fornecido');
@@ -955,10 +1504,7 @@ app.get('/api/tts', async (req, res) => {
 // ==========================================
 // AVATAR VIDEO GENERATION (D-ID / HEYGEN)
 // ==========================================
-app.post('/api/admin/marketing/generate-avatar-video', authMiddleware, async (req, res) => {
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({ success: false, error: 'Acesso restrito ao administrador.' });
-  }
+app.post('/api/admin/marketing/generate-avatar-video', requireInteractiveAdmin, async (req, res) => {
 
   const { text, avatarUrl, voiceId, apiKey } = req.body || {};
   const cleanText = (text || '').trim();
@@ -1062,34 +1608,8 @@ app.post('/api/admin/marketing/generate-avatar-video', authMiddleware, async (re
 // ==========================================
 // GOOGLE CALENDAR SETUP & SYNC API
 // ==========================================
-app.post('/api/admin/calendar/setup', async (req, res) => {
+app.post('/api/admin/calendar/setup', requireInteractiveAdmin, async (req, res) => {
   try {
-    const adminKey = req.headers['x-admin-key'] || req.query.adminKey || req.body?.adminKey;
-    const isLocal =
-      req.ip === '127.0.0.1' ||
-      req.ip === '::1' ||
-      req.ip === '::ffff:127.0.0.1' ||
-      req.hostname === 'localhost';
-
-    let authorized = isLocal;
-    if (!authorized && adminKey && (adminKey === config.geminiApiKey || adminKey === 'assistente-zap-sync')) {
-      authorized = true;
-    }
-    if (!authorized) {
-      const authHeader = req.headers.authorization;
-      const token = authHeader?.replace('Bearer ', '') || req.query.token || req.body?.token;
-      if (token) {
-        const user = userService.getUserByMagicToken(token);
-        if (user && (user.role === 'ADMIN' || user.id === 1)) {
-          authorized = true;
-        }
-      }
-    }
-
-    if (!authorized) {
-      return res.status(401).json({ success: false, error: 'Acesso não autorizado para configurar o Calendar.' });
-    }
-
     const { credentials, token } = req.body;
     if (!credentials && !token) {
       return res.status(400).json({ success: false, error: 'Credenciais ou token não fornecidos.' });
@@ -1116,7 +1636,7 @@ app.post('/api/admin/calendar/setup', async (req, res) => {
   }
 });
 
-app.post('/api/admin/calendar/sync', async (req, res) => {
+app.post('/api/admin/calendar/sync', requireInteractiveAdmin, async (req, res) => {
   try {
     const appointmentService = require('../services/appointmentService');
     const syncResult = await appointmentService.syncPendingAdminAppointmentsToGoogle();
@@ -1127,11 +1647,7 @@ app.post('/api/admin/calendar/sync', async (req, res) => {
 });
 
 // List all registered clients
-app.get('/api/admin/users-list', (req, res) => {
-  const adminKey = req.headers['x-admin-key'] || req.query.adminKey;
-  if (!adminKey || (adminKey !== 'assistente-zap-sync' && adminKey !== config.geminiApiKey)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
+app.get('/api/admin/users-list', requireInteractiveAdmin, (req, res) => {
   try {
     const users = db.prepare('SELECT id, phone_number, name, role, plan, trial_ends_at, created_at FROM users ORDER BY id DESC').all();
     res.json({ success: true, count: users.length, users });
@@ -1141,47 +1657,9 @@ app.get('/api/admin/users-list', (req, res) => {
 });
 
 // Resolve a failed user request: register expense and send WhatsApp confirmation
-app.post('/api/admin/fix-user-expense', async (req, res) => {
+app.post('/api/admin/fix-user-expense', requireInteractiveAdmin, async (req, res) => {
   try {
-    const adminKey = req.headers['x-admin-key'] || req.query.adminKey || req.body?.adminKey;
-    const isLocal =
-      req.ip === '127.0.0.1' ||
-      req.ip === '::1' ||
-      req.ip === '::ffff:127.0.0.1' ||
-      req.hostname === 'localhost';
-
-    let authorized = isLocal;
-    if (!authorized && adminKey && (adminKey === config.geminiApiKey || adminKey === 'assistente-zap-sync')) {
-      authorized = true;
-    }
-    if (!authorized) {
-      const authHeader = req.headers.authorization;
-      const token = authHeader?.replace('Bearer ', '') || req.query.token || req.body?.token;
-      if (token) {
-        const user = userService.getUserByMagicToken(token);
-        if (user && (user.role === 'ADMIN' || user.id === 1)) {
-          authorized = true;
-        }
-      }
-    }
-
-    if (!authorized) {
-      return res.status(401).json({ success: false, error: 'Acesso não autorizado.' });
-    }
-
-    // 1. Auto-fix Gemini API key in memory if there is a known typo or new key provided
-    if (config.geminiApiKey && config.geminiApiKey.includes('B8tpfH0')) {
-      config.geminiApiKey = config.geminiApiKey.replace('B8tpfH0', 'B8tpFh0');
-      process.env.GEMINI_API_KEY = config.geminiApiKey;
-      if (aiService.setApiKey) aiService.setApiKey(config.geminiApiKey);
-    }
-    if (req.body?.geminiApiKey) {
-      config.geminiApiKey = req.body.geminiApiKey.trim();
-      process.env.GEMINI_API_KEY = config.geminiApiKey;
-      if (aiService.setApiKey) aiService.setApiKey(config.geminiApiKey);
-    }
-
-    // 2. Identify target client
+    // 1. Identify target client
     let targetUser = null;
     const { userId, phoneNumber, search } = req.body || {};
 
@@ -1803,6 +2281,16 @@ app.delete('/api/appointments/:id', authMiddleware, (req, res) => {
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+app.use((err, req, res, next) => {
+  console.error('[Express Error Handler]', err);
+  if (res.headersSent) return next(err);
+  const status = err.status || err.statusCode || 500;
+  return res.status(status).json({
+    success: false,
+    error: config.isProduction ? 'Erro interno no servidor.' : (err.message || 'Erro interno.'),
+  });
 });
 
 function startServer(port = 3333) {

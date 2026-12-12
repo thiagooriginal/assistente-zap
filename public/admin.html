@@ -115,12 +115,13 @@
 
       <form id="adminLoginForm" onsubmit="event.preventDefault(); executeAdminLogin();" class="space-y-4 text-left">
         <div class="space-y-1.5">
-          <label class="text-xs font-bold text-zinc-300">Senha ou PIN do Administrador</label>
+          <label class="text-xs font-bold text-zinc-300">Senha do Administrador</label>
           <div class="relative">
             <input 
               type="password" 
               id="adminPassInput" 
-              placeholder="Digite a senha (ex: admin123 ou 9513)" 
+              placeholder="Digite a senha de administrador" 
+              autocomplete="current-password"
               class="w-full px-4 py-3.5 bg-black/50 border border-zinc-700/80 rounded-2xl text-white text-sm focus:outline-none focus:border-[#00F59B] transition pr-12"
               autofocus
             >
@@ -128,12 +129,17 @@
               <span id="peekIcon">👁️</span>
             </button>
           </div>
-          <p class="text-[11px] text-zinc-500">
-            💡 Clique para preencher: 
-            <button type="button" onclick="fillAdminPass('admin123')" class="text-zinc-300 bg-zinc-800 hover:bg-zinc-700 hover:text-[#00F59B] px-1.5 py-0.5 rounded cursor-pointer transition font-mono border border-zinc-700/60 text-[10px]">admin123</button> 
-            ou PIN 
-            <button type="button" onclick="fillAdminPass('9513')" class="text-zinc-300 bg-zinc-800 hover:bg-zinc-700 hover:text-[#00F59B] px-1.5 py-0.5 rounded cursor-pointer transition font-mono border border-zinc-700/60 text-[10px]">9513</button>
-          </p>
+        </div>
+
+        <div id="mfaStepContainer" class="hidden space-y-1.5">
+          <label class="text-xs font-bold text-cyan-300">Código MFA (Autenticador TOTP ou Recuperação)</label>
+          <input 
+            type="text" 
+            id="adminMfaInput" 
+            placeholder="000000" 
+            autocomplete="one-time-code"
+            class="w-full px-4 py-3 bg-black/50 border border-cyan-500/40 rounded-2xl text-white text-sm font-mono tracking-widest focus:outline-none focus:border-[#00F59B] transition"
+          >
         </div>
 
         <div id="loginAlertBox" class="hidden p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 text-xs"></div>
@@ -1034,6 +1040,90 @@
           </div>
         </div>
       </div>
+
+      <!-- Segurança & Autenticador MFA -->
+      <div class="p-5 rounded-3xl bg-[#11131a] border border-zinc-800 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-3">
+          <div>
+            <div class="flex items-center gap-2">
+              <h3 class="text-base font-extrabold text-white">Segurança da Conta &amp; Autenticador MFA</h3>
+              <span id="mfaCurrentStatusBadge" class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-zinc-800 text-zinc-300 border border-zinc-700">Verificando...</span>
+            </div>
+            <p class="text-xs text-zinc-400 mt-0.5">Troque seu autenticador TOTP mantendo o acesso atual válido até confirmar o novo código.</p>
+          </div>
+          <button id="btnOpenMfaRotate" onclick="openMfaRotation()" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-extrabold text-white transition">
+            Trocar autenticador
+          </button>
+        </div>
+
+        <div id="mfaRotateFeedback" class="hidden p-3 rounded-xl text-xs font-semibold"></div>
+
+        <!-- Passo 1: Validar autenticador atual -->
+        <div id="mfaRotateStep1" class="hidden p-4 rounded-2xl bg-zinc-900/90 border border-zinc-800 space-y-3">
+          <div>
+            <p class="text-xs font-extrabold text-white">1. Confirme seu autenticador atual</p>
+            <p class="text-[11px] text-zinc-400 mt-0.5">Seu autenticador atual continua válido se você desistir antes de confirmar o novo.</p>
+          </div>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input id="mfaCurrentCodeInput" type="text" autocomplete="one-time-code" inputmode="text" placeholder="Código de 6 dígitos atual (ou código de recuperação)" class="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-violet-500">
+            <button id="btnStartMfaRotate" onclick="startMfaRotation()" class="px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-extrabold text-white transition shrink-0">
+              Gerar novo autenticador
+            </button>
+            <button id="btnCancelMfaStep1" onclick="cancelMfaRotation()" class="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-zinc-300 transition shrink-0">
+              Cancelar
+            </button>
+          </div>
+        </div>
+
+        <!-- Passo 2: Exibir novo segredo + códigos de recuperação (uma única vez) + confirmar novo código -->
+        <div id="mfaRotateStep2" class="hidden p-4 rounded-2xl bg-zinc-900/90 border border-amber-500/30 space-y-4">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <p class="text-xs font-extrabold text-white">2. Configure e confirme o novo autenticador</p>
+              <p class="text-[11px] text-zinc-400 mt-0.5">Adicione a chave abaixo no seu app autenticador e digite o código gerado para concluir a troca.</p>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="p-3 rounded-xl bg-zinc-950 border border-zinc-800 space-y-1.5">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-bold text-zinc-400 uppercase tracking-wider">Chave secreta (Base32)</span>
+                <button type="button" onclick="copyMfaField('mfaNewSecretDisplay')" class="text-[11px] font-bold text-violet-400 hover:text-violet-300">Copiar</button>
+              </div>
+              <p id="mfaNewSecretDisplay" class="font-mono text-xs text-emerald-400 break-all select-all"></p>
+            </div>
+
+            <div class="p-3 rounded-xl bg-zinc-950 border border-zinc-800 space-y-1.5">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-bold text-zinc-400 uppercase tracking-wider">Link otpauth://</span>
+                <button type="button" onclick="copyMfaField('mfaNewUriDisplay')" class="text-[11px] font-bold text-violet-400 hover:text-violet-300">Copiar</button>
+              </div>
+              <p id="mfaNewUriDisplay" class="font-mono text-[11px] text-zinc-300 break-all select-all"></p>
+            </div>
+          </div>
+
+          <div id="mfaRecoveryCodesBox" class="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p class="text-xs font-extrabold text-amber-300">Exibição única: salve seus novos códigos de recuperação agora</p>
+              <button type="button" onclick="copyMfaRecoveryCodes()" class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-[11px] font-bold text-amber-200 transition">
+                Copiar códigos
+              </button>
+            </div>
+            <p class="text-[11px] text-amber-200/80">Estes códigos não serão mostrados novamente após confirmar ou sair desta tela.</p>
+            <div id="mfaRecoveryCodesList" class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1"></div>
+          </div>
+
+          <div class="flex flex-col sm:flex-row gap-2 pt-1">
+            <input id="mfaNewConfirmCodeInput" type="text" autocomplete="one-time-code" inputmode="numeric" maxlength="6" placeholder="Código de 6 dígitos do NOVO autenticador" class="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-emerald-500">
+            <button id="btnConfirmMfaRotate" onclick="confirmMfaRotation()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-extrabold text-white transition shrink-0">
+              Confirmar novo autenticador
+            </button>
+            <button id="btnCancelMfaStep2" onclick="cancelMfaRotation()" class="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-zinc-300 transition shrink-0">
+              Desistir da troca
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
 
   </div>
@@ -1116,34 +1206,32 @@
     let authToken = null;
     let currentUser = null;
 
-    function getQueryParam(name) {
-      const url = new URLSearchParams(window.location.search);
-      return url.get(name);
+    function getCookieValue(name) {
+      const match = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
+      return match ? decodeURIComponent(match[1]) : null;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function initAuth() {
-      // 1. From URL
-      const qToken = getQueryParam('token');
-      if (qToken) {
-        authToken = qToken;
-        try { localStorage.setItem('auth_token', qToken); } catch (e) {}
-      }
-
-      // 2. From LocalStorage
-      if (!authToken) {
-        try { authToken = localStorage.getItem('auth_token'); } catch (e) {}
-      }
-
-      // 3. Verify
-      if (authToken) {
-        verifyAuth();
-      } else {
-        showAuthOverlay();
-      }
+      try { localStorage.removeItem('auth_token'); } catch (e) {}
+      verifyAuth();
     }
 
     async function authFetch(url, options = {}) {
       options.headers = options.headers || {};
+      options.credentials = 'same-origin';
+      const csrf = getCookieValue('csrf_token');
+      if (csrf) {
+        options.headers['X-CSRF-Token'] = csrf;
+      }
       if (authToken) {
         options.headers['Authorization'] = `Bearer ${authToken}`;
       }
@@ -1160,7 +1248,12 @@
         const json = await res.json();
         if (json.success && json.user) {
           currentUser = json.user;
-          if (currentUser.role === 'ADMIN' || currentUser.id === 1) {
+          if (currentUser.role === 'ADMIN') {
+            if (currentUser.mfaRequired && !currentUser.mfaVerified) {
+              showAuthOverlay('Verificação MFA (TOTP) obrigatória para acessar o painel administrativo.');
+              document.getElementById('mfaStepContainer')?.classList.remove('hidden');
+              return;
+            }
             hideAuthOverlay();
             loadAllAdminData();
           } else {
@@ -1191,14 +1284,6 @@
       lucide.createIcons();
     }
 
-    function fillAdminPass(pass) {
-      const inp = document.getElementById('adminPassInput');
-      if (inp) {
-        inp.value = pass;
-        executeAdminLogin();
-      }
-    }
-
     function togglePassPeek() {
       const inp = document.getElementById('adminPassInput');
       const icon = document.getElementById('peekIcon');
@@ -1215,6 +1300,7 @@
 
     async function executeAdminLogin() {
       const pass = document.getElementById('adminPassInput')?.value?.trim();
+      const mfaRaw = document.getElementById('adminMfaInput')?.value?.trim() || '';
       const alertBox = document.getElementById('loginAlertBox');
       const btnTxt = document.getElementById('btnLoginText');
       if (!pass) {
@@ -1226,21 +1312,34 @@
       alertBox.classList.add('hidden');
       btnTxt.innerText = 'Autenticando...';
 
+      const payload = { password: pass };
+      if (mfaRaw) {
+        if (/^\d{6}$/.test(mfaRaw)) payload.mfaCode = mfaRaw;
+        else payload.recoveryCode = mfaRaw;
+      }
+
       try {
         const res = await fetch('/api/auth/admin-login', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ password: pass })
+          body: JSON.stringify(payload)
         });
         const json = await res.json();
+        if (json.mfaRequired && !json.success) {
+          document.getElementById('mfaStepContainer')?.classList.remove('hidden');
+          document.getElementById('adminMfaInput')?.focus();
+          alertBox.innerText = json.error || json.message || 'Informe o código MFA (TOTP) do seu autenticador.';
+          alertBox.classList.remove('hidden');
+          return;
+        }
         if (json.success && json.token) {
           authToken = json.token;
-          try { localStorage.setItem('auth_token', json.token); } catch (e) {}
           currentUser = json.user;
           hideAuthOverlay();
           loadAllAdminData();
         } else {
-          alertBox.innerText = json.error || 'Senha incorreta. Tente "admin123" ou "9513".';
+          alertBox.innerText = json.error || 'Credenciais administrativas inválidas.';
           alertBox.classList.remove('hidden');
         }
       } catch (err) {
@@ -1251,12 +1350,14 @@
       }
     }
 
-    function handleLogout() {
+    async function handleLogout() {
       if (confirm('Deseja realmente sair do painel administrativo?')) {
         try {
-          localStorage.removeItem('auth_token');
-          document.cookie = 'auth_token=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;';
+          await authFetch('/api/auth/logout', { method: 'POST' });
         } catch (e) {}
+        clearMfaRotationState();
+        authToken = null;
+        currentUser = null;
         window.location.href = '/';
       }
     }
@@ -1298,6 +1399,9 @@
         loadAsaasDashboard();
       } else if (tab === 'analyzer') {
         loadBusinessAnalyses();
+      } else if (tab === 'system') {
+        checkSystemHealth();
+        loadAdminMfaStatus();
       }
       lucide.createIcons();
     }
@@ -1662,10 +1766,10 @@
         container.innerHTML = json.data.map(u => `
           <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-xl flex items-center justify-between text-xs">
             <div>
-              <p class="font-bold text-white">${u.name || 'Sem nome'} <span class="text-zinc-500 font-normal">(${u.phone})</span></p>
-              <p class="text-[10px] text-zinc-400">Plano: <b>${u.plan}</b> • Role: ${u.role}</p>
+              <p class="font-bold text-white">${escapeHtml(u.name || 'Sem nome')} <span class="text-zinc-500 font-normal">(${escapeHtml(u.phone_number || u.phone || '')})</span></p>
+              <p class="text-[10px] text-zinc-400">Plano: <b>${escapeHtml(u.plan)}</b> • Role: ${escapeHtml(u.role)}</p>
             </div>
-            <span class="px-2 py-0.5 rounded text-[10px] font-bold ${u.plan === 'PRO' ? 'bg-[#00F59B] text-black' : 'bg-zinc-800 text-zinc-300'}">${u.plan}</span>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold ${u.plan === 'PRO' ? 'bg-[#00F59B] text-black' : 'bg-zinc-800 text-zinc-300'}">${escapeHtml(u.plan)}</span>
           </div>
         `).join('');
       } catch (e) {
@@ -1762,25 +1866,249 @@
 
     async function checkSystemHealth() {
       try {
-        const res = await fetch('/api/health');
+        const res = await authFetch('/api/health');
         const json = await res.json();
         const elGem = document.getElementById('healthGeminiStatus');
         const elWa = document.getElementById('healthWaStatus');
         const elCal = document.getElementById('healthCalStatus');
 
         if (elGem) {
-          elGem.innerText = json.gemini?.working ? '🟢 Ativa & Respondendo' : '🟡 Chave Configurada';
-          elGem.className = json.gemini?.working ? 'text-sm font-extrabold text-emerald-400' : 'text-sm font-extrabold text-amber-400';
+          const gemConfigured = Boolean(json.gemini?.configured);
+          elGem.innerText = gemConfigured ? '🟢 Chave Configurada' : '🔴 Não Configurada';
+          elGem.className = gemConfigured ? 'text-sm font-extrabold text-emerald-400' : 'text-sm font-extrabold text-rose-400';
         }
         if (elWa) {
-          elWa.innerText = json.whatsapp?.connected ? `🟢 Conectado (${json.whatsapp.phone || 'Online'})` : '🔴 Aguardando QR Code';
+          elWa.innerText = json.whatsapp?.connected ? '🟢 Conectado' : '🔴 Aguardando QR Code';
           elWa.className = json.whatsapp?.connected ? 'text-sm font-extrabold text-emerald-400' : 'text-sm font-extrabold text-rose-400';
         }
         if (elCal) {
           elCal.innerText = json.calendar?.connected ? '🟢 Sincronizado' : '⚪ Opcional (Desconectado)';
           elCal.className = json.calendar?.connected ? 'text-sm font-extrabold text-emerald-400' : 'text-sm font-extrabold text-zinc-400';
         }
-      } catch (e) {}
+      } catch (e) {
+        console.warn('checkSystemHealth:', e);
+      }
+    }
+
+    // -------------------------------------------------------------
+    // MFA ROTATION (TROCAR AUTENTICADOR)
+    // -------------------------------------------------------------
+    let pendingMfaRotationData = null;
+    let isMfaConfirmInFlight = false;
+
+    function setMfaRotateFeedback(message, tone = 'info') {
+      const el = document.getElementById('mfaRotateFeedback');
+      if (!el) return;
+      if (!message) {
+        el.className = 'hidden p-3 rounded-xl text-xs font-semibold';
+        el.textContent = '';
+        return;
+      }
+      const styles = {
+        success: 'p-3 rounded-xl text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30',
+        error: 'p-3 rounded-xl text-xs font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/30',
+        warning: 'p-3 rounded-xl text-xs font-semibold bg-amber-500/15 text-amber-200 border border-amber-500/40',
+        info: 'p-3 rounded-xl text-xs font-semibold bg-zinc-800/80 text-zinc-300 border border-zinc-700',
+      };
+      el.className = styles[tone] || styles.info;
+      el.textContent = message;
+    }
+
+    function setMfaConfirmInFlight(inFlight) {
+      isMfaConfirmInFlight = Boolean(inFlight);
+      const btnConfirm = document.getElementById('btnConfirmMfaRotate');
+      const btnCancel2 = document.getElementById('btnCancelMfaStep2');
+      const btnCancel1 = document.getElementById('btnCancelMfaStep1');
+      const btnOpen = document.getElementById('btnOpenMfaRotate');
+      const newInput = document.getElementById('mfaNewConfirmCodeInput');
+
+      if (btnConfirm) {
+        btnConfirm.disabled = isMfaConfirmInFlight;
+        btnConfirm.textContent = isMfaConfirmInFlight ? 'Confirmando...' : 'Confirmar novo autenticador';
+      }
+      if (btnCancel2) btnCancel2.disabled = isMfaConfirmInFlight;
+      if (btnCancel1) btnCancel1.disabled = isMfaConfirmInFlight;
+      if (btnOpen) btnOpen.disabled = isMfaConfirmInFlight;
+      if (newInput) newInput.disabled = isMfaConfirmInFlight;
+    }
+
+    function clearMfaRotationState() {
+      pendingMfaRotationData = null;
+      const step1 = document.getElementById('mfaRotateStep1');
+      const step2 = document.getElementById('mfaRotateStep2');
+      if (step1) step1.classList.add('hidden');
+      if (step2) step2.classList.add('hidden');
+      const curInput = document.getElementById('mfaCurrentCodeInput');
+      const newInput = document.getElementById('mfaNewConfirmCodeInput');
+      if (curInput) curInput.value = '';
+      if (newInput) newInput.value = '';
+      const secretEl = document.getElementById('mfaNewSecretDisplay');
+      const uriEl = document.getElementById('mfaNewUriDisplay');
+      const listEl = document.getElementById('mfaRecoveryCodesList');
+      if (secretEl) secretEl.textContent = '';
+      if (uriEl) uriEl.textContent = '';
+      if (listEl) listEl.innerHTML = '';
+    }
+
+    async function loadAdminMfaStatus() {
+      const badge = document.getElementById('mfaCurrentStatusBadge');
+      if (!badge) return;
+      try {
+        const res = await authFetch('/api/admin/security/mfa/status');
+        const json = await res.json();
+        if (!res.ok || !json.success) {
+          badge.textContent = 'Indisponível';
+          badge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30';
+          return;
+        }
+        if (json.hasUserTotp && json.mfaEnabled) {
+          badge.textContent = 'Autenticador ativo';
+          badge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+        } else {
+          badge.textContent = 'Configuração inicial pendente';
+          badge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30';
+        }
+      } catch (e) {
+        badge.textContent = 'Erro ao verificar';
+        badge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30';
+      }
+    }
+
+    function openMfaRotation() {
+      if (isMfaConfirmInFlight) return;
+      clearMfaRotationState();
+      setMfaRotateFeedback('');
+      const step1 = document.getElementById('mfaRotateStep1');
+      if (step1) step1.classList.remove('hidden');
+      document.getElementById('mfaCurrentCodeInput')?.focus();
+    }
+
+    function cancelMfaRotation() {
+      if (isMfaConfirmInFlight) return;
+      clearMfaRotationState();
+      setMfaRotateFeedback('Troca cancelada. Seu autenticador atual permanece ativo e válido.', 'info');
+    }
+
+    async function startMfaRotation() {
+      const input = document.getElementById('mfaCurrentCodeInput');
+      const raw = String(input?.value || '').trim();
+      if (!raw) {
+        setMfaRotateFeedback('Informe o código de 6 dígitos do autenticador atual ou um código de recuperação.', 'error');
+        return;
+      }
+
+      const payload = /^\d{6}$/.test(raw)
+        ? { currentMfaCode: raw }
+        : { currentRecoveryCode: raw };
+
+      const btn = document.getElementById('btnStartMfaRotate');
+      if (btn) btn.disabled = true;
+      setMfaRotateFeedback('');
+
+      try {
+        const res = await authFetch('/api/admin/security/mfa/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const json = await res.json();
+        if (!res.ok || !json.success) {
+          setMfaRotateFeedback(json.error || 'Não foi possível validar o autenticador atual.', 'error');
+          return;
+        }
+
+        if (input) input.value = '';
+        pendingMfaRotationData = {
+          recoveryCodes: Array.isArray(json.recoveryCodes) ? json.recoveryCodes : []
+        };
+
+        document.getElementById('mfaRotateStep1')?.classList.add('hidden');
+        document.getElementById('mfaRotateStep2')?.classList.remove('hidden');
+
+        const secretEl = document.getElementById('mfaNewSecretDisplay');
+        const uriEl = document.getElementById('mfaNewUriDisplay');
+        const listEl = document.getElementById('mfaRecoveryCodesList');
+        if (secretEl) secretEl.textContent = json.secret || '';
+        if (uriEl) uriEl.textContent = json.otpauthUri || '';
+        if (listEl) {
+          listEl.innerHTML = pendingMfaRotationData.recoveryCodes
+            .map(code => `<span class="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-amber-500/30 font-mono text-xs font-bold text-amber-200 text-center select-all">${escapeHtml(code)}</span>`)
+            .join('');
+        }
+
+        document.getElementById('mfaNewConfirmCodeInput')?.focus();
+      } catch (e) {
+        setMfaRotateFeedback('Erro de comunicação ao iniciar troca de autenticador.', 'error');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function confirmMfaRotation() {
+      if (isMfaConfirmInFlight) return;
+      const codeInput = document.getElementById('mfaNewConfirmCodeInput');
+      const code = String(codeInput?.value || '').trim();
+      if (!/^\d{6}$/.test(code)) {
+        setMfaRotateFeedback('Digite o código de 6 dígitos gerado pelo novo autenticador.', 'error');
+        return;
+      }
+
+      setMfaConfirmInFlight(true);
+      setMfaRotateFeedback('Confirmando novo autenticador...', 'info');
+
+      try {
+        const res = await authFetch('/api/admin/security/mfa/verify-setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code })
+        });
+        let json = null;
+        try {
+          json = await res.json();
+        } catch (_) {
+          json = null;
+        }
+
+        if (res.status >= 500 || !json) {
+          setMfaRotateFeedback('Resultado indeterminado: a conexão ou resposta do servidor foi interrompida durante a confirmação. A troca pode já ter sido gravada; verifique tentando entrar novamente antes de repetir.', 'warning');
+          return;
+        }
+
+        if (!res.ok || !json.success) {
+          setMfaRotateFeedback(json.error || 'Código do novo autenticador inválido.', 'error');
+          return;
+        }
+
+        clearMfaRotationState();
+        setMfaRotateFeedback('Novo autenticador confirmado! Os códigos de recuperação foram ocultados permanentemente e o autenticador anterior foi invalidado.', 'success');
+        await loadAdminMfaStatus();
+      } catch (e) {
+        setMfaRotateFeedback('Resultado indeterminado: a conexão caiu enquanto a confirmação estava em andamento. A troca pode já ter sido gravada no servidor; verifique antes de tentar novamente.', 'warning');
+      } finally {
+        setMfaConfirmInFlight(false);
+      }
+    }
+
+    async function copyMfaField(elementId) {
+      const text = document.getElementById(elementId)?.textContent?.trim();
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        setMfaRotateFeedback('Valor copiado para a área de transferência.', 'info');
+      } catch (e) {
+        setMfaRotateFeedback('Não foi possível copiar automaticamente. Selecione e copie manualmente.', 'error');
+      }
+    }
+
+    async function copyMfaRecoveryCodes() {
+      const codes = pendingMfaRotationData?.recoveryCodes || [];
+      if (!codes.length) return;
+      try {
+        await navigator.clipboard.writeText(codes.join('\n'));
+        setMfaRotateFeedback('Códigos de recuperação copiados. Guarde-os em local seguro antes de confirmar.', 'info');
+      } catch (e) {
+        setMfaRotateFeedback('Não foi possível copiar automaticamente. Selecione e copie manualmente.', 'error');
+      }
     }
 
     // Modal Helpers
@@ -1842,7 +2170,7 @@
     // -------------------------------------------------------------
     async function loadAsaasDashboard() {
       try {
-        const res = await fetch('/api/asaas/status');
+        const res = await authFetch('/api/asaas/status');
         const json = await res.json();
         if (json.success && json.configured) {
           const balEl = document.getElementById('asaasBalanceDisplay');
@@ -1866,7 +2194,7 @@
       tbody.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-zinc-500">Buscando pagamentos do Asaas...</td></tr>';
 
       try {
-        const res = await fetch('/api/asaas/payments');
+        const res = await authFetch('/api/asaas/payments');
         const json = await res.json();
         const payments = (json.livePayments && json.livePayments.length > 0) ? json.livePayments : (json.localPayments || []);
 
@@ -1921,7 +2249,7 @@
       tbody.innerHTML = '<tr><td colspan="6" class="py-4 text-center text-zinc-500">Buscando contatos do site...</td></tr>';
 
       try {
-        const res = await fetch('/api/admin/leads');
+        const res = await authFetch('/api/admin/leads');
         const json = await res.json();
         const leads = json.leads || [];
 
@@ -1934,28 +2262,28 @@
           const cleanPhone = String(lead.phone || '').replace(/\D/g, '');
           const formattedPhone = cleanPhone.replace(/^55/, '').replace(/^(\d{2})(\d{5})(\d{4}).*/, '($1) $2-$3') || lead.phone;
           const date = lead.created_at ? new Date(lead.created_at).toLocaleString('pt-BR') : '-';
-          const safeName = (lead.name || 'Cliente').replace(/'/g, '');
+          const agentLabel = lead.agent_name || lead.agent_key || '';
 
           return `
             <tr class="hover:bg-zinc-900/50 transition">
-              <td class="py-3 px-3 font-bold text-white">${lead.name || 'Sem nome'}</td>
+              <td class="py-3 px-3 font-bold text-white">${escapeHtml(lead.name || 'Sem nome')}</td>
               <td class="py-3 px-3 font-mono text-cyan-300 font-semibold">
-                <a href="https://wa.me/${cleanPhone}" target="_blank" class="hover:underline flex items-center gap-1">
-                  <span>${formattedPhone}</span>
+                <a href="https://wa.me/${encodeURIComponent(cleanPhone)}" target="_blank" rel="noopener noreferrer" class="hover:underline flex items-center gap-1">
+                  <span>${escapeHtml(formattedPhone)}</span>
                   <i data-lucide="message-circle" class="w-3 h-3 text-emerald-400"></i>
                 </a>
               </td>
-              <td class="py-3 px-3 font-bold text-violet-300">${lead.agent_name || lead.agent_key}</td>
+              <td class="py-3 px-3 font-bold text-violet-300">${escapeHtml(agentLabel)}</td>
               <td class="py-3 px-3">
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">TESTOU</span>
               </td>
-              <td class="py-3 px-3 text-zinc-400 text-[11px]">${date}</td>
+              <td class="py-3 px-3 text-zinc-400 text-[11px]">${escapeHtml(date)}</td>
               <td class="py-3 px-3 text-right">
                 <div class="flex items-center justify-end gap-1.5">
-                  <button onclick="viewLeadConversation('${cleanPhone}', '${safeName}', '${(lead.agent_name || lead.agent_key).replace(/'/g, '')}')" class="px-2.5 py-1 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold text-[10px] transition cursor-pointer flex items-center gap-1">
+                  <button type="button" data-phone="${escapeHtml(cleanPhone)}" data-name="${escapeHtml(lead.name || 'Cliente')}" data-agent="${escapeHtml(agentLabel)}" onclick="viewLeadConversation(this.dataset.phone, this.dataset.name, this.dataset.agent)" class="px-2.5 py-1 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold text-[10px] transition cursor-pointer flex items-center gap-1">
                     💬 Diálogo
                   </button>
-                  <button onclick="fillPixFromLead('${safeName}', '${cleanPhone}')" class="px-2.5 py-1 rounded-xl bg-gradient-to-r from-[#00F59B] to-emerald-400 hover:opacity-90 text-black font-extrabold text-[10px] transition cursor-pointer">
+                  <button type="button" data-phone="${escapeHtml(cleanPhone)}" data-name="${escapeHtml(lead.name || 'Cliente')}" onclick="fillPixFromLead(this.dataset.name, this.dataset.phone)" class="px-2.5 py-1 rounded-xl bg-gradient-to-r from-[#00F59B] to-emerald-400 hover:opacity-90 text-black font-extrabold text-[10px] transition cursor-pointer">
                     ⚡ Cobrar Pix
                   </button>
                 </div>
@@ -1998,7 +2326,7 @@
       if (btnTxt) btnTxt.innerText = 'Gerando Pix no Asaas...';
 
       try {
-        const res = await fetch('/api/asaas/create-pix', {
+        const res = await authFetch('/api/asaas/create-pix', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, phone, value, description }),
@@ -2050,7 +2378,7 @@
       if (btnTxt) btnTxt.innerText = 'Criando link no Asaas...';
 
       try {
-        const res = await fetch('/api/asaas/create-link', {
+        const res = await authFetch('/api/asaas/create-link', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, value, maxInstallmentCount: installments, description }),
@@ -2114,7 +2442,7 @@
       if (modal) modal.classList.remove('hidden');
 
       try {
-        const res = await fetch(`/api/admin/lead-conversation/${phone}`);
+        const res = await authFetch(`/api/admin/lead-conversation/${phone}`);
         const json = await res.json();
         const msgs = json.messages || [];
 
@@ -2181,7 +2509,7 @@
       btnTxt.innerText = 'Varrendo página e analisando com IA (pode levar 10s)...';
 
       try {
-        const res = await fetch('/api/admin/analyze-business', {
+        const res = await authFetch('/api/admin/analyze-business', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url, companyName, niche, description })
@@ -2256,7 +2584,7 @@
       if (!tbody) return;
 
       try {
-        const res = await fetch('/api/admin/business-analyses');
+        const res = await authFetch('/api/admin/business-analyses');
         const json = await res.json();
         const list = json.analyses || [];
 
@@ -2265,24 +2593,26 @@
           return;
         }
 
+        window._cachedAnalysesMap = {};
         tbody.innerHTML = list.map(item => {
           const date = item.created_at ? new Date(item.created_at).toLocaleDateString('pt-BR') : '-';
-          const safeData = JSON.stringify(item.data || {}).replace(/'/g, '&#39;').replace(/"/g, '&quot;');
+          window._cachedAnalysesMap[item.id] = item.data || {};
+          const safeUrl = /^https?:\/\//i.test(String(item.url || '')) ? String(item.url) : '';
 
           return `
             <tr class="hover:bg-zinc-900/50 transition">
-              <td class="py-3 px-3 font-bold text-white">${item.company_name || 'Sem nome'}</td>
-              <td class="py-3 px-3 font-mono text-cyan-300 text-[11px]">${item.niche || 'Geral'}</td>
+              <td class="py-3 px-3 font-bold text-white">${escapeHtml(item.company_name || 'Sem nome')}</td>
+              <td class="py-3 px-3 font-mono text-cyan-300 text-[11px]">${escapeHtml(item.niche || 'Geral')}</td>
               <td class="py-3 px-3 text-zinc-400 text-[11px] truncate max-w-[180px]">
-                ${item.url ? `<a href="${item.url}" target="_blank" class="hover:underline text-blue-400">${item.url}</a>` : '-'}
+                ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="hover:underline text-blue-400">${escapeHtml(safeUrl)}</a>` : '-'}
               </td>
-              <td class="py-3 px-3 text-zinc-500 text-[11px]">${date}</td>
+              <td class="py-3 px-3 text-zinc-500 text-[11px]">${escapeHtml(date)}</td>
               <td class="py-3 px-3 text-right">
                 <div class="flex items-center justify-end gap-1.5">
-                  <button onclick='viewAnalysisData(${safeData})' class="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10px] font-bold transition cursor-pointer">
+                  <button type="button" onclick="viewAnalysisData(window._cachedAnalysesMap[${Number(item.id)}])" class="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10px] font-bold transition cursor-pointer">
                     👁️ Ver
                   </button>
-                  <button onclick="deleteAnalysisRecord(${item.id})" class="px-2 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-900 text-rose-300 text-[10px] font-bold transition cursor-pointer">
+                  <button type="button" onclick="deleteAnalysisRecord(${Number(item.id)})" class="px-2 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-900 text-rose-300 text-[10px] font-bold transition cursor-pointer">
                     🗑️
                   </button>
                 </div>
@@ -2306,7 +2636,7 @@
     async function deleteAnalysisRecord(id) {
       if (!confirm('Deseja excluir esta análise?')) return;
       try {
-        await fetch('/api/admin/business-analyses/' + id, { method: 'DELETE' });
+        await authFetch('/api/admin/business-analyses/' + id, { method: 'DELETE' });
         loadBusinessAnalyses();
       } catch (e) {
         alert('Erro ao excluir: ' + e.message);
