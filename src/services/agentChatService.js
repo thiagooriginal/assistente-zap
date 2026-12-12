@@ -171,21 +171,39 @@ Suas características:
 };
 
 /**
- * Chave canônica de telefone (só dígitos, com DDI).
- * - 10/11 dígitos sem DDI recebem 55 (mesma regra do cadastro de leads em app.js).
- * - Celular brasileiro: 55+DDD+9+8 dígitos e 55+DDD+8 dígitos são a mesma linha
- *   (o WhatsApp ainda entrega JIDs antigos sem o nono dígito). Só vale quando os
- *   8 dígitos finais começam com 6-9 (faixa de celular), para não juntar fixo e celular.
- * - Fora disso, a comparação é exata. Retorna '' para valores que não são telefone.
+ * Chave canônica de um telefone internacional (só dígitos, já com DDI).
+ * Celular brasileiro: 55+DDD+9+8 dígitos e 55+DDD+8 dígitos são a mesma linha
+ * (o WhatsApp ainda entrega JIDs antigos sem o nono dígito). Só vale quando os
+ * 8 dígitos finais começam com 6-9 (faixa de celular), para não juntar fixo e celular.
+ * Fora disso, a comparação é exata. Retorna '' para valores que não são telefone.
  */
-function phoneKey(value) {
-  let d = String(value || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-  if (d.length === 10 || d.length === 11) d = `55${d}`;
-  if (d.length < 10 || d.length > 15) return '';
+function canonicalInternationalPhone(digits) {
+  const d = String(digits || '');
+  if (!/^\d+$/.test(d) || d.length < 8 || d.length > 15) return '';
   if (d.startsWith('55') && d.length === 13 && d[4] === '9' && /[6-9]/.test(d[5])) {
     return d.slice(0, 4) + d.slice(5);
   }
   return d;
+}
+
+/**
+ * Telefone recebido do WhatsApp (usuário do JID ou vínculo LID -> telefone).
+ * Já vem em formato internacional: o DDI é preservado e nunca se acrescenta 55.
+ */
+function whatsappPhoneKey(value) {
+  const user = String(value ?? '').split('@')[0].split(':')[0].trim();
+  if (!/^\d+$/.test(user)) return '';
+  return canonicalInternationalPhone(user);
+}
+
+/**
+ * Telefone cadastrado (leads.phone, agent_messages.phone).
+ * Só aqui vale a regra do cadastro (app.js): 10/11 dígitos são número local e recebem 55.
+ */
+function storedPhoneKey(value) {
+  let d = String(value ?? '').replace(/\D/g, '');
+  if (d.length === 10 || d.length === 11) d = `55${d}`;
+  return canonicalInternationalPhone(d);
 }
 
 /**
@@ -197,7 +215,7 @@ function phoneKeyFromLid(lid) {
   try {
     const mappingFile = path.join(config.authDir, `lid-mapping-${lid}_reverse.json`);
     if (!fs.existsSync(mappingFile)) return '';
-    return phoneKey(JSON.parse(fs.readFileSync(mappingFile, 'utf8')));
+    return whatsappPhoneKey(JSON.parse(fs.readFileSync(mappingFile, 'utf8')));
   } catch (e) {
     return '';
   }
@@ -208,18 +226,19 @@ function phoneKeyFromLid(lid) {
  * - "<telefone>[:aparelho]@s.whatsapp.net" -> telefone do próprio JID;
  * - "<lid>[:aparelho]@lid" -> telefone do vínculo confiável; sem vínculo, nenhuma identidade.
  * Qualquer outro JID (grupo, canal, broadcast) não tem identidade.
+ * O telefone do WhatsApp é internacional: o DDI recebido é preservado.
  * Quando há JID, phoneNumber é ignorado (no client.js ele é derivado do mesmo JID).
- * Sem JID (chamada interna), aceita apenas um telefone explícito.
+ * Sem JID (chamada interna), aceita apenas um telefone explícito, no formato do cadastro.
  */
 function resolveSenderPhoneKey(phoneNumber, rawJid = '') {
   const jid = String(rawJid || '').trim().toLowerCase();
-  if (!jid) return phoneKey(phoneNumber);
+  if (!jid) return storedPhoneKey(phoneNumber);
   const at = jid.lastIndexOf('@');
   if (at <= 0) return '';
   const user = jid.slice(0, at).split(':')[0];
   const server = jid.slice(at + 1);
   if (!/^\d+$/.test(user)) return '';
-  if (server === 's.whatsapp.net') return phoneKey(user);
+  if (server === 's.whatsapp.net') return whatsappPhoneKey(user);
   if (server === 'lid') return phoneKeyFromLid(user);
   return '';
 }
@@ -240,7 +259,7 @@ function findActiveLead(phoneNumber, rawJid = '') {
       WHERE phone LIKE ?
       ORDER BY id DESC
     `).all(`%${key.slice(-8)}`);
-    return rows.find((lead) => phoneKey(lead.phone) === key) || null;
+    return rows.find((lead) => storedPhoneKey(lead.phone) === key) || null;
   } catch (err) {
     console.error('Erro ao buscar lead ativo:', err.message);
     return null;
@@ -248,35 +267,41 @@ function findActiveLead(phoneNumber, rawJid = '') {
 }
 
 /**
- * Record message in history
+ * Record message in history.
+ * originVerified = true só quando a mensagem pertence a uma conversa cuja identidade
+ * foi verificada pelo JID (findActiveLead corrigido). O padrão é false: registros sem
+ * origem verificada ficam no banco, mas não entram no contexto enviado ao Gemini.
  */
-function recordMessage(leadId, phone, agentKey, role, content) {
+function recordMessage(leadId, phone, agentKey, role, content, { originVerified = false } = {}) {
   try {
     db.prepare(`
-      INSERT INTO agent_messages (lead_id, phone, agent_key, role, content)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(leadId || null, String(phone).replace(/\D/g, ''), agentKey || 'OTHER', role, content);
+      INSERT INTO agent_messages (lead_id, phone, agent_key, role, content, origin_verified)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(leadId || null, String(phone).replace(/\D/g, ''), agentKey || 'OTHER', role, content, originVerified ? 1 : 0);
   } catch (err) {
     console.error('Erro ao registrar mensagem do agente no banco:', err.message);
   }
 }
 
 /**
- * Get recent conversation history for lead
+ * Histórico usado como contexto do Gemini para o lead.
+ * Só entram mensagens com origem verificada (origin_verified = 1) e cuja chave
+ * canônica é a do próprio contato. O histórico legado (origin_verified = 0) continua
+ * no banco, mas fica fora do contexto: o código antigo podia ter gravado ali mensagens
+ * de outro remetente com o telefone deste lead.
  */
 function getRecentHistory(phone, limit = 8) {
-  const key = phoneKey(phone);
+  const key = storedPhoneKey(phone);
   if (!key) return [];
 
   try {
-    // Mesmo critério de identidade do findActiveLead: o LIKE só pré-filtra,
-    // e só entram mensagens cuja chave canônica é a do próprio contato.
+    // O LIKE só pré-filtra; a decisão é a igualdade da chave canônica.
     return db.prepare(`
       SELECT role, content, phone FROM agent_messages
-      WHERE phone LIKE ?
+      WHERE phone LIKE ? AND origin_verified = 1
       ORDER BY id DESC
     `).all(`%${key.slice(-8)}`)
-      .filter((row) => phoneKey(row.phone) === key)
+      .filter((row) => storedPhoneKey(row.phone) === key)
       .slice(0, limit)
       .map(({ role, content }) => ({ role, content }))
       .reverse();
@@ -447,6 +472,8 @@ async function handleLeadMessage(sock, msg, senderCleanNumber) {
   const replyJid = msg.key?.remoteJid;
   const lead = findActiveLead(senderCleanNumber, replyJid);
   if (!lead) return false;
+  // Origem verificada: o lead veio da identidade do JID desta conversa.
+  const originVerified = Boolean(resolveSenderPhoneKey('', replyJid));
 
   console.log(`[AgentChat] 🤖 Lead identificado: ${lead.name} (${senderCleanNumber || replyJid}) testando agente ${lead.agent_name || lead.agent_key}`);
 
@@ -502,7 +529,7 @@ async function handleLeadMessage(sock, msg, senderCleanNumber) {
     });
 
     // Record incoming user message
-    recordMessage(lead.id, lead.phone, lead.agent_key, 'user', text || '[Mensagem de Áudio]');
+    recordMessage(lead.id, lead.phone, lead.agent_key, 'user', text || '[Mensagem de Áudio]', { originVerified });
 
     // Check if response triggers photos dispatch
     let cleanReplyText = replyText;
@@ -559,7 +586,7 @@ async function handleLeadMessage(sock, msg, senderCleanNumber) {
     console.log(`[AgentChat] Resposta do agente ${lead.agent_name} enviada com sucesso para ${targetDestJid}! (Fotos: ${shouldSendPhotos})`);
 
     // Record assistant's reply
-    recordMessage(lead.id, lead.phone, lead.agent_key, 'assistant', cleanReplyText);
+    recordMessage(lead.id, lead.phone, lead.agent_key, 'assistant', cleanReplyText, { originVerified });
 
     // Update status to ACTIVE
     try {
@@ -575,7 +602,8 @@ async function handleLeadMessage(sock, msg, senderCleanNumber) {
 
 module.exports = {
   findActiveLead,
-  phoneKey,
+  whatsappPhoneKey,
+  storedPhoneKey,
   resolveSenderPhoneKey,
   recordMessage,
   getRecentHistory,
