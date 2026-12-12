@@ -97,7 +97,7 @@ function validateEnvironment() {
   }
 
   if (!config.asaasWebhookSecret) {
-    warnings.push('ASAAS_WEBHOOK_SECRET não definida: configure antes de ativar produção.');
+    warnings.push('ASAAS_WEBHOOK_SECRET não definida: POST /api/webhooks/asaas recusará todos os eventos (503) até ser configurada.');
   }
 
   return { ok: errors.length === 0, errors, warnings };
