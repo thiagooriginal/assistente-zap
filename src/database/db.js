@@ -271,6 +271,9 @@ ensureColumnExists('incomes', 'user_id', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumnExists('scheduled_payments', 'user_id', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumnExists('reminder_logs', 'user_id', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumnExists('appointments', 'google_event_id', 'TEXT');
+// Histórico do agente: registros antigos ficam com 0 (origem não verificada) e não
+// entram no contexto do Gemini; o fluxo corrigido grava 1.
+ensureColumnExists('agent_messages', 'origin_verified', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumnExists('users', 'magic_token_expires_at', 'TEXT');
 ensureColumnExists('users', 'session_token', 'TEXT');
 ensureColumnExists('users', 'session_expires_at', 'TEXT');
