@@ -13,6 +13,7 @@ const aiService = require('../services/aiService');
 const calendarService = require('../services/calendarService');
 const whatsappClient = require('../whatsapp/client');
 const asaasService = require('../services/asaasService');
+const notificationOutbox = require('../services/notificationOutbox');
 const agentChatService = require('../services/agentChatService');
 const businessAnalyzerService = require('../services/businessAnalyzerService');
 const totpService = require('../services/totpService');
@@ -549,54 +550,43 @@ app.post('/api/asaas/create-link', requireInteractiveAdmin, async (req, res) => 
   }
 });
 
-app.post('/api/webhooks/asaas', async (req, res) => {
-  if (config.asaasWebhookSecret) {
-    const token = req.headers['asaas-access-token'];
-    if (!token || !timingSafeCompare(token, config.asaasWebhookSecret)) {
-      logSecurityEvent({
-        eventType: AUDIT_EVENTS.WEBHOOK_INVALID_SIGNATURE,
-        req,
-        status: 'BLOCKED',
-        details: { provider: 'asaas' },
-      });
-      return res.status(401).json({ success: false, error: 'Token de webhook Asaas inválido.' });
-    }
+app.post('/api/webhooks/asaas', (req, res) => {
+  // Fail-closed: sem ASAAS_WEBHOOK_SECRET o webhook não aceita nenhum evento.
+  if (!config.asaasWebhookSecret) {
+    logSecurityEvent({
+      eventType: AUDIT_EVENTS.WEBHOOK_INVALID_SIGNATURE,
+      req,
+      status: 'BLOCKED',
+      details: { provider: 'asaas', reason: 'secret_not_configured' },
+    });
+    return res.status(503).json({ success: false, error: 'Webhook Asaas indisponível: segredo não configurado.' });
   }
+
+  const token = req.headers['asaas-access-token'];
+  if (!token || !timingSafeCompare(token, config.asaasWebhookSecret)) {
+    logSecurityEvent({
+      eventType: AUDIT_EVENTS.WEBHOOK_INVALID_SIGNATURE,
+      req,
+      status: 'BLOCKED',
+      details: { provider: 'asaas' },
+    });
+    return res.status(401).json({ success: false, error: 'Token de webhook Asaas inválido.' });
+  }
+
+  let result;
   try {
-    const eventData = req.body || {};
-    const result = await asaasService.handleWebhookEvent(eventData);
-
-    // If payment confirmed and phone is available, notify via WhatsApp
-    if (result.isPaid) {
-      const payment = eventData.payment;
-      try {
-        const row = db.prepare('SELECT customer_name, customer_phone, value FROM asaas_payments WHERE asaas_id = ?').get(payment.id);
-        const phone = row?.customer_phone;
-        const name = row?.customer_name || 'Cliente';
-        const val = Number(payment.value || row?.value || 0).toFixed(2).replace('.', ',');
-
-        if (phone && whatsappClient.sendWhatsAppMessage) {
-          const targetJid = `${String(phone).replace(/\D/g, '')}@s.whatsapp.net`;
-          const confirmationMsg =
-            `🎉 *PAGAMENTO CONFIRMADO!* 🚀\n\n` +
-            `Olá, *${name}*! Confirmamos o recebimento do seu pagamento de *R$ ${val}* via Asaas.\n\n` +
-            `Seu Agente de Inteligência Artificial da RAIA RH foi ativado com sucesso!\n\n` +
-            `Nossa equipe de suporte técnico e engenharia de IA entrará em contato em instantes para os ajustes finais do seu fluxo de atendimento.\n\n` +
-            `Dúvidas? Basta responder esta mensagem!`;
-
-          await whatsappClient.sendWhatsAppMessage(targetJid, confirmationMsg);
-          console.log(`[Asaas Webhook] Notificação de pagamento enviada para WhatsApp ${phone}`);
-        }
-      } catch (waErr) {
-        console.warn('[Asaas Webhook] Erro ao enviar notificação WhatsApp:', waErr.message);
-      }
-    }
-
-    res.json({ success: true, received: true });
+    // Gravação obrigatória: evento, cobrança e outbox na mesma transação.
+    // Qualquer falha devolve 500 para o Asaas reenviar o evento.
+    result = asaasService.handleWebhookEvent(req.body || {});
   } catch (err) {
-    console.error('Erro em /api/webhooks/asaas:', err);
-    res.status(500).json({ success: false, error: err.message });
+    console.error('Erro em /api/webhooks/asaas:', err.message);
+    return res.status(500).json({ success: false, error: 'Falha ao registrar evento Asaas.' });
   }
+
+  // O envio do WhatsApp acontece fora da requisição, pelo worker do outbox.
+  if (result.enqueued) notificationOutbox.kick();
+
+  return res.json({ success: true, received: true, duplicate: Boolean(result.duplicate) });
 });
 
 app.get('/api/asaas/payments', requireInteractiveAdmin, async (req, res) => {
@@ -2295,6 +2285,7 @@ app.use((err, req, res, next) => {
 
 function startServer(port = 3333) {
   return new Promise((resolve) => {
+    notificationOutbox.start({ send: whatsappClient.sendWhatsAppMessageStrict });
     const server = app.listen(port, () => {
       console.log(`\n📊 Dashboard financeiro Multi-Tenant disponível em: http://localhost:${port}`);
       resolve(server);

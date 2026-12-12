@@ -248,9 +248,57 @@ async function startWhatsAppBot() {
   return sock;
 }
 
+/**
+ * Envio para o outbox: ao contrário de sendWhatsAppMessage, lança erro quando
+ * não há socket, o destino é inválido ou o Baileys falha, para o worker
+ * poder registrar a falha.
+ *
+ * Classificação para o outbox (só falha comprovada permite nova tentativa):
+ *   - erro lançado por esta função ANTES de chamar o Baileys (destino
+ *     inválido, sem socket, socket com ws fechado): nada foi entregue ao
+ *     Baileys, então a mensagem não saiu;
+ *   - QUALQUER erro do sendMessage, inclusive o Boom 428 "Connection Closed",
+ *     recebe outcome = 'unknown' e a notificação vai para REVIEW. No rc14 o 428
+ *     do caminho de texto ocorre antes da escrita do stanza, mas o erro não
+ *     carrega a origem, a versão instalada não é fixada (Dockerfile usa
+ *     npm install e o package.json aceita ^7.0.0-rc.14) e isso não foi
+ *     verificado com o Baileys real;
+ *   - sendMessage resolveu sem key.id: também outcome = 'unknown'.
+ */
+async function sendViaSocket(sock, phoneDigits, text) {
+  const clean = String(phoneDigits || '').replace(/\D/g, '');
+  if (clean.length < 10) throw new Error('Destinatário inválido para WhatsApp.');
+  if (!sock || !sock.user) throw new Error('WhatsApp sem socket conectado.');
+  if (sock.ws && sock.ws.isOpen === false) throw new Error('WhatsApp com conexão fechada; envio não iniciado.');
+  const finalJid = `${clean}@s.whatsapp.net`;
+  let sent;
+  try {
+    sent = await sock.sendMessage(finalJid, { text });
+  } catch (err) {
+    const wrapped = err instanceof Error ? err : new Error(String(err));
+    wrapped.outcome = 'unknown';
+    throw wrapped;
+  }
+  if (!sent?.key?.id) {
+    const err = new Error('Baileys resolveu o envio sem key.id; resultado indeterminado.');
+    err.outcome = 'unknown';
+    throw err;
+  }
+  try {
+    db.prepare('INSERT OR IGNORE INTO processed_messages (id, sender_jid) VALUES (?, ?)').run(sent.key.id, finalJid);
+  } catch (_) {}
+  return sent.key.id;
+}
+
+function sendWhatsAppMessageStrict(phoneDigits, text) {
+  return sendViaSocket(currentSock, phoneDigits, text);
+}
+
 module.exports = {
   startWhatsAppBot,
   sendWhatsAppMessage,
+  sendWhatsAppMessageStrict,
+  sendViaSocket,
   getTargetJid,
   isWhatsAppConnected: () => Boolean(currentSock && currentSock.user),
   getWhatsAppUser: () => currentSock?.user || null,
