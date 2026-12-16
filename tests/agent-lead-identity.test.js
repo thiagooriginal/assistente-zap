@@ -176,6 +176,26 @@ function fakeSock() {
 }
 const msgFrom = (jid, text, id) => ({ key: { remoteJid: jid, fromMe: false, id }, message: { conversation: text } });
 
+test('remetente excluído não recebe resposta comercial por telefone ou LID', async (t) => {
+  const envName = 'COMMERCIAL_DEMO_EXCLUDED_PHONE';
+  const previousValue = process.env[envName];
+  process.env[envName] = PHONE_A;
+  t.after(() => {
+    if (previousValue === undefined) delete process.env[envName];
+    else process.env[envName] = previousValue;
+  });
+
+  geminiCalls.length = 0;
+  const sock = fakeSock();
+  for (const jid of [`${PHONE_A}@s.whatsapp.net`, '551198765432@s.whatsapp.net', `${LID_A}@lid`]) {
+    assert.equal(agent.findActiveLead(PHONE_A, jid), null);
+    assert.equal(await agent.handleLeadMessage(sock, msgFrom(jid, 'oi', 'IN-TEST'), PHONE_A), false);
+  }
+  assert.equal(geminiCalls.length, 0);
+  assert.deepEqual(sock.sent, []);
+  assert.equal(idOf(agent.findActiveLead('', `${PHONE_B}@s.whatsapp.net`)), leadB);
+});
+
 test('atendimento de A usa só o contexto de A e responde para A', async () => {
   geminiCalls.length = 0;
   const sock = fakeSock();

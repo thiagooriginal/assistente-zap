@@ -252,6 +252,11 @@ function findActiveLead(phoneNumber, rawJid = '') {
   const key = resolveSenderPhoneKey(phoneNumber, rawJid);
   if (!key) return null;
 
+  const excludedPhone = canonicalInternationalPhone(
+    (process.env.COMMERCIAL_DEMO_EXCLUDED_PHONE || '').trim()
+  );
+  if (key === excludedPhone) return null;
+
   try {
     // O LIKE só pré-filtra; a decisão é a igualdade da chave canônica.
     const rows = db.prepare(`
