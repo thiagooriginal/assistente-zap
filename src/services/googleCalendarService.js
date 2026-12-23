@@ -721,6 +721,19 @@ async function getGoogleBusySlots(userId, { timeMin, timeMax, calendarId = null,
   }
 }
 
+function getCalendarEventDisplayNames(appointment) {
+  const clientName = appointment.client_name || 'Cliente';
+  const clientPrefix = `${clientName} — `;
+  const title = appointment.title || '';
+  const serviceFromTitle = title.startsWith(clientPrefix) ? title.slice(clientPrefix.length) : title;
+
+  return {
+    clientName,
+    serviceName: appointment.service_name || serviceFromTitle || 'Atendimento',
+    staffName: appointment.staff_name || 'Profissional',
+  };
+}
+
 /**
  * Creates an event in the user's authorized Google Calendar
  */
@@ -754,9 +767,7 @@ async function createCalendarEvent(userId, appointment, targetCalendarId = null)
     }
   } catch (_) {}
 
-  const clientName = appointment.client_name || 'Cliente';
-  const serviceName = appointment.service_name || appointment.title || 'Atendimento';
-  const staffName = appointment.staff_name || 'Profissional';
+  const { clientName, serviceName, staffName } = getCalendarEventDisplayNames(appointment);
   const duration = appointment.duration_min || 45;
 
   // Identificador determinístico estável compatível com RFC 4648 Base32Hex da API Google Calendar
@@ -1061,9 +1072,7 @@ async function updateCalendarEvent(userId, googleEventId, appointment, targetCal
   const oauth2 = getOAuth2Client(userId);
   const calendar = google.calendar({ version: 'v3', auth: oauth2 });
 
-  const clientName = appointment.client_name || 'Cliente';
-  const serviceName = appointment.service_name || appointment.title || 'Atendimento';
-  const staffName = appointment.staff_name || 'Profissional';
+  const { clientName, serviceName, staffName } = getCalendarEventDisplayNames(appointment);
   const duration = appointment.duration_min || 45;
 
   const eventPayload = {

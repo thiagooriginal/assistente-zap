@@ -119,7 +119,13 @@ async function processGoogleSyncOutbox(filterUserId = null) {
     let apt = null;
 
     try {
-      apt = db.prepare('SELECT * FROM appointments WHERE id = ?').get(item.appointment_id);
+      apt = db.prepare(`
+        SELECT a.*, service.name AS service_name, staff.name AS staff_name
+        FROM appointments a
+        LEFT JOIN client_services service ON service.id = a.service_id AND service.user_id = a.user_id
+        LEFT JOIN client_staff staff ON staff.id = a.staff_id AND staff.user_id = a.user_id
+        WHERE a.id = ? AND a.user_id = ?
+      `).get(item.appointment_id, item.user_id);
       if (!apt) {
         // Appointment was deleted or invalid
         db.prepare(`
