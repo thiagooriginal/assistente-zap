@@ -783,6 +783,26 @@ function resolveCandidateDays(datePreference, baseDate = new Date()) {
     return [makeDay(target, Math.max(0, diffDays), null)];
   }
 
+  // DD/MM ou DD/MM/YYYY direto
+  const brDateMatch = normPref.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?$/);
+  if (brDateMatch) {
+    const day = Number(brDateMatch[1]);
+    const month = Number(brDateMatch[2]);
+    let year = brDateMatch[3]
+      ? (brDateMatch[3].length === 2 ? 2000 + Number(brDateMatch[3]) : Number(brDateMatch[3]))
+      : baseDate.getFullYear();
+    const todayStart = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate());
+    let target = new Date(year, month - 1, day);
+    if (!brDateMatch[3] && target < todayStart) {
+      year += 1;
+      target = new Date(year, month - 1, day);
+    }
+    if (target.getFullYear() === year && target.getMonth() === month - 1 && target.getDate() === day) {
+      const diffDays = Math.round((target.getTime() - todayStart.getTime()) / (24 * 60 * 60 * 1000));
+      return [makeDay(target, Math.max(0, diffDays), null)];
+    }
+  }
+
   // Nome do dia da semana (ex: "sexta", "sabado", "segunda")
   for (const [key, targetDayIdx] of Object.entries(WEEKDAY_NAME_TO_INDEX)) {
     if (normPref.includes(key)) {
@@ -844,7 +864,9 @@ function filterSlotsByPreference(slots, period, timeConstraint) {
 
 function getRequestedExactTime(normText, nluTime = null, timeConstraint = null) {
   if (timeConstraint && !/^first_available$/i.test(timeConstraint)) return null;
-  const explicit = normText.match(/\bas\s+(\d{1,2}(?:[:h]\d{2}|h)?)(?![\d:/])/i)?.[1];
+  const explicit =
+    normText.match(/\bas\s+(\d{1,2}(?:[:h]\d{2}|h)?)(?![\d:/])/i)?.[1] ||
+    normText.match(/(?:^|[\s,])(\d{1,2}(?::\d{2}|h\d{0,2}))(?![\d:/])/i)?.[1];
   const match = String(explicit || nluTime || '').trim().match(/^([01]?\d|2[0-3])(?:(?:[:h])([0-5]\d)|h)?$/i);
   return match ? String(match[1]).padStart(2, '0') + ':' + (match[2] || '00') : null;
 }
@@ -883,7 +905,10 @@ function extractDeterministicTemporal(normText) {
   let datePref = null;
   let periodPref = null;
 
-  if (/\bhoje\b/i.test(clean)) {
+  const brDateMatch = clean.match(/\b(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\b/);
+  if (brDateMatch) {
+    datePref = brDateMatch[1];
+  } else if (/\bhoje\b/i.test(clean)) {
     datePref = 'hoje';
   } else if (/\bamanha\b/i.test(clean)) {
     datePref = 'amanha';
@@ -1234,6 +1259,69 @@ async function dispatchRescheduleHandoff(uid, cleanPhone, session, salon = null)
   // 4. Se o encaminhamento automático não puder ser garantido ou falhar, fornece orientação verdadeira sem falsas promessas
   return `Sem problemas! Seu agendamento atual continua 100% garantido e confirmado. ✨\n\n` +
     `Para remarcar ou ajustar seu horário, por favor entre em contato com a nossa recepção ${contactInfo}. Assim nossa equipe encontra o melhor horário para você!`;
+}
+
+function extractExplicitDatePreference(normText, nluDatePref = null) {
+  if (!normText || typeof normText !== 'string') return nluDatePref || null;
+  const explicitDateMatch = normText.match(
+    /\b(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d{4}-\d{2}-\d{2}|hoje|amanha|(?:segunda|terca|quarta|quinta|sexta|sabado|domingo)-feira|(?:na|para|dia)\s+(?:segunda|terca|quarta|quinta|sexta|sabado|domingo))\b/i
+  );
+  if (explicitDateMatch) {
+    return extractDeterministicTemporal(normText).datePref || explicitDateMatch[1];
+  }
+  return nluDatePref || null;
+}
+
+async function resolveExplicitDateTimeOverride({ uid, session, normText, nluResult = {} }) {
+  if (!session?.selectedService) return null;
+
+  const slots = session.candidateSlots || [];
+  const explicitDatePref = extractExplicitDatePreference(normText, nluResult.datePreference);
+  const requestedTime = getRequestedExactTime(normText, nluResult.time, nluResult.timeConstraint);
+
+  const hasNewExplicitRequest = Boolean(
+    explicitDatePref ||
+    (requestedTime && !slots.some((s) => s.time === requestedTime))
+  );
+  if (!hasNewExplicitRequest) return null;
+
+  const detTemp = extractDeterministicTemporal(normText);
+  const effectiveDatePref = explicitDatePref || session.requestedDatePref;
+  const effectivePeriod = nluResult.period || detTemp.periodPref || null;
+  const effectiveConstraint = nluResult.timeConstraint || null;
+  if (explicitDatePref) session.requestedDatePref = explicitDatePref;
+
+  const targetDays = resolveCandidateDays(effectiveDatePref);
+  if (requestedTime) {
+    const slot = await findRequestedSlot(uid, session.selectedService, session.selectedStaff, targetDays, requestedTime);
+    if (slot) {
+      session.candidateSlots = [slot];
+      session.state = 'AWAITING_SLOT';
+      return formatCandidateSlotsMessage([slot], session.selectedService, session.selectedStaff, null);
+    }
+  }
+
+  let newSlots = await findCandidateSlots(uid, session.selectedService, session.selectedStaff, targetDays);
+  if (effectivePeriod || effectiveConstraint) {
+    newSlots = filterSlotsByPreference(newSlots, effectivePeriod, effectiveConstraint);
+  }
+
+  if (newSlots.length > 0) {
+    session.candidateSlots = newSlots;
+    session.state = 'AWAITING_SLOT';
+    const alternatives = formatCandidateSlotsMessage(newSlots, session.selectedService, session.selectedStaff, effectivePeriod);
+    return requestedTime
+      ? `O horário das *${formatTimeFriendly(requestedTime)}* não está disponível. ${alternatives}`
+      : alternatives;
+  }
+
+  if (requestedTime) {
+    session.candidateSlots = [];
+    session.state = 'AWAITING_SLOT';
+    return `Não encontrei disponibilidade às *${formatTimeFriendly(requestedTime)}*. Gostaria de verificar outro horário ou dia?`;
+  }
+
+  return null;
 }
 
 /**
@@ -1637,6 +1725,11 @@ async function handleConversationalV2({
       session.candidateSlots = [];
       session.state = 'IDLE';
     } else {
+      const explicitOverrideReply = await resolveExplicitDateTimeOverride({ uid, session, normText, nluResult });
+      if (explicitOverrideReply) {
+        return explicitOverrideReply;
+      }
+
       const pickedSlot = resolveSlotSelection(slots, normText, nluResult.time);
 
       if (pickedSlot) {
@@ -2395,6 +2488,12 @@ async function dispatchMessage(salonUserId, sock, msg) {
     }
 
     case 'AWAITING_SLOT': {
+      const explicitOverrideReply = await resolveExplicitDateTimeOverride({ uid, session, normText });
+      if (explicitOverrideReply) {
+        replyText = explicitOverrideReply;
+        break;
+      }
+
       const slots = session.candidateSlots || [];
       const pickedSlot = resolveSlotSelection(slots, normText, null);
 
