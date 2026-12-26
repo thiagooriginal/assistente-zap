@@ -1315,10 +1315,13 @@ async function resolveExplicitDateTimeOverride({ uid, session, normText, nluResu
       : alternatives;
   }
 
-  if (requestedTime) {
+  if (newSlots.length === 0) {
     session.candidateSlots = [];
     session.state = 'AWAITING_SLOT';
-    return `Não encontrei disponibilidade às *${formatTimeFriendly(requestedTime)}*. Gostaria de verificar outro horário ou dia?`;
+    if (requestedTime) {
+      return `Não encontrei disponibilidade às *${formatTimeFriendly(requestedTime)}* nessa data. Gostaria de verificar outro horário ou dia?`;
+    }
+    return `Não encontrei horários disponíveis para *${session.selectedService.name}* nessa data. Gostaria de verificar outro dia ou horário? ✨`;
   }
 
   return null;
@@ -1705,7 +1708,12 @@ async function handleConversationalV2({
   }
 
   // 5. Seleção de Horário/Slot
-  if (session.state === 'AWAITING_SLOT' && (session.candidateSlots?.length > 0)) {
+  if (
+    session.state === 'AWAITING_SLOT' &&
+    (session.candidateSlots?.length > 0 ||
+      extractExplicitDatePreference(normText, nluResult.datePreference) ||
+      getRequestedExactTime(normText, nluResult.time, nluResult.timeConstraint))
+  ) {
     const slots = session.candidateSlots;
     const num = parseInt(normText, 10);
     let pickedSlot = null;
