@@ -842,6 +842,33 @@ function filterSlotsByPreference(slots, period, timeConstraint) {
   return filtered;
 }
 
+function getRequestedExactTime(normText, nluTime = null, timeConstraint = null) {
+  if (timeConstraint && !/^first_available$/i.test(timeConstraint)) return null;
+  const explicit = normText.match(/\bas\s+(\d{1,2}(?:[:h]\d{2}|h)?)(?![\d:/])/i)?.[1];
+  const match = String(explicit || nluTime || '').trim().match(/^([01]?\d|2[0-3])(?:(?:[:h])([0-5]\d)|h)?$/i);
+  return match ? String(match[1]).padStart(2, '0') + ':' + (match[2] || '00') : null;
+}
+
+async function findRequestedSlot(userId, service, staff, targetDays, time) {
+  const durationMin = service.duration_min || 45;
+  for (const day of targetDays) {
+    const startDt = day.dateStr + 'T' + time + ':00';
+    const end = new Date(new Date(startDt).getTime() + durationMin * 60000);
+    const pad = (n) => String(n).padStart(2, '0');
+    const endDt = end.getFullYear() + '-' + pad(end.getMonth() + 1) + '-' + pad(end.getDate()) +
+      'T' + pad(end.getHours()) + ':' + pad(end.getMinutes()) + ':' + pad(end.getSeconds());
+    const result = await salonAppointmentService.checkSlotAvailability(userId, {
+      startDt,
+      endDt,
+      serviceId: service.id,
+      staffId: staff?.id ?? null,
+      durationMin,
+    });
+    if (result.available) return { number: 1, date: day.dateStr, time, dayLabel: day.label, staffName: result.staffName };
+  }
+  return null;
+}
+
 /**
  * Extrai preferências temporais deterministicamente a partir de texto normalizado
  * @param {string} normText
@@ -1724,6 +1751,16 @@ async function handleConversationalV2({
       const effectiveConstraint = nluResult.timeConstraint || session.requestedTimeConstraint;
 
       const targetDays = resolveCandidateDays(effectiveDatePref);
+      const requestedTime = getRequestedExactTime(normText, nluResult.time, nluResult.timeConstraint);
+      if (requestedTime) {
+        const slot = await findRequestedSlot(uid, matchedService, session.selectedStaff, targetDays, requestedTime);
+        if (slot) {
+          session.candidateSlots = [slot];
+          session.state = 'AWAITING_SLOT';
+          return formatCandidateSlotsMessage([slot], matchedService, session.selectedStaff, null);
+        }
+      }
+
       let slots = await findCandidateSlots(uid, session.selectedService, session.selectedStaff, targetDays);
 
       const hadTimePreference = Boolean(effectivePeriod || effectiveConstraint);
@@ -1734,9 +1771,14 @@ async function handleConversationalV2({
       if (slots.length > 0) {
         session.candidateSlots = slots;
         session.state = 'AWAITING_SLOT';
-        return formatCandidateSlotsMessage(slots, session.selectedService, session.selectedStaff, effectivePeriod);
+        const alternatives = formatCandidateSlotsMessage(slots, session.selectedService, session.selectedStaff, effectivePeriod);
+        return requestedTime ? `O horário das *${formatTimeFriendly(requestedTime)}* não está disponível. ${alternatives}` : alternatives;
       } else {
         session.state = 'IDLE';
+        session.candidateSlots = [];
+        if (requestedTime) {
+          return `Não encontrei disponibilidade às *${formatTimeFriendly(requestedTime)}*. Gostaria de verificar outro horário ou dia?`;
+        }
         if (hadTimePreference) {
           const prefDesc = effectivePeriod ? `no período da ${effectivePeriod}` : 'no horário solicitado';
           return `Não encontrei horários disponíveis para *${matchedService.name}* ${prefDesc} nessa data. Você teria disponibilidade em outro turno ou dia? Me avise para eu verificar! ✨`;
